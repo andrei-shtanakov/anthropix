@@ -100,7 +100,7 @@ defmodule Anthropix do
   which will send messages to the specified process.
   """
   use Anthropix.Schemas
-  alias Anthropix.APIError
+  alias Anthropix.{APIError, SSE}
 
   defstruct [:req]
 
@@ -478,8 +478,6 @@ defmodule Anthropix do
     end
   end
 
-  @sse_regex ~r/event:\s*(\w+)\ndata:\s*({.+})\n/
-
   @sse_events [
     "message_start",
     "content_block_start",
@@ -493,15 +491,19 @@ defmodule Anthropix do
   @spec stream_handler(pid()) :: fun()
   defp stream_handler(pid) do
     fn {:data, data}, {req, res} ->
+      # Events can be split across chunk boundaries, so whatever the previous
+      # chunk left unconsumed is carried forward on the response.
+      {events, buffer} = SSE.parse(Map.get(res.private, :sse_buffer, "") <> data)
+
       res =
-        @sse_regex
-        |> Regex.scan(data)
-        |> Enum.filter(& match?([_, event, _data] when event in @sse_events, &1))
-        |> Enum.map(fn [_, _event, data] -> Jason.decode!(data) end)
+        events
+        |> Enum.filter(fn {event, _data} -> event in @sse_events end)
+        |> Enum.map(fn {_event, data} -> Jason.decode!(data) end)
         |> Enum.reduce(res, fn data, res ->
           Process.send(pid, {self(), {:data, data}}, [])
           stream_merge(res, data)
         end)
+        |> Req.Response.put_private(:sse_buffer, buffer)
 
       {:cont, {req, res}}
     end
@@ -523,6 +525,16 @@ defmodule Anthropix do
       update_in(body, ["content"], fn content ->
         List.update_at(content, i, fn block ->
           update_in(block, ["text"], & &1 <> delta["text"])
+        end)
+      end)
+    end)
+  end
+
+  defp stream_merge(res, %{"type" => "content_block_delta", "index" => i, "delta" => %{"type" => "thinking_delta"} = delta}) do
+    update_in(res.body, fn body ->
+      update_in(body, ["content"], fn content ->
+        List.update_at(content, i, fn block ->
+          update_in(block, ["thinking"], & (&1 || "") <> delta["thinking"])
         end)
       end)
     end)

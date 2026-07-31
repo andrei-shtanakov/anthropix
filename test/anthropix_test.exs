@@ -248,6 +248,25 @@ defmodule AnthropixTest do
       assert Anthropix.StreamCatcher.get_state(pid) |> length() == 31
       GenServer.stop(pid)
     end
+
+    test "accumulates thinking deltas into the final message" do
+      {:ok, pid} = Anthropix.StreamCatcher.start_link()
+      client = Mock.client(& Mock.stream(&1, :messages_thinking))
+      assert {:ok, task} = Anthropix.chat(client, [
+        model: "claude-3-7-sonnet-20250219",
+        messages: [
+          %{role: "user", content: "How many R's are there in strawberry?"}
+        ],
+        thinking: %{type: "enabled", budget_tokens: 1024},
+        max_tokens: 2048,
+        stream: pid
+      ])
+
+      assert {:ok, res} = Task.await(task)
+      block = Enum.find(res["content"], & &1["type"] == "thinking")
+      assert block["thinking"] =~ "strawberry"
+      GenServer.stop(pid)
+    end
   end
 
 end
