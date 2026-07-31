@@ -200,9 +200,45 @@ Algorithm:
 5. When `active` is empty: in `:running`, return the results in the original order; in
    `:draining`, return the cancelled outcome and pass no results on.
 
-Per-tool execution is unchanged from stage one: `spawn_monitor` with the tool's own
-deadline, every failure class normalised to an `is_error` result, and no detail reaching
-the model.
+Per-tool execution keeps stage one's semantics — `spawn_monitor`, every failure class
+normalised to an `is_error` result, no detail reaching the model — but its **deadline
+mechanism has to be rebuilt**, and this is the part most easily lost.
+
+Today the deadline is a blocking `receive ... after tool.timeout` inside `Executor.invoke/2`.
+That single selective receive also awaits the `:DOWN` after killing a timed-out worker and
+flushes a reply that raced the kill. A non-blocking dispatcher has no such receive, so all
+four behaviours become state transitions — and stage one's tests would not notice their
+absence, because they drive the blocking `Executor` and would keep passing.
+
+Each active entry therefore carries its own timer:
+
+```elixir
+active[monitor_ref] = %{
+  pid: pid,
+  index: index,
+  tool_use: tool_use,
+  timer_ref: timer_ref
+}
+```
+
+On dispatch, `Process.send_after(self(), {:tool_timeout, monitor_ref}, tool.timeout)`.
+
+| Event | Transition |
+| --- | --- |
+| Result arrives first | Accept it, cancel the timer, drop the entry from `active` |
+| `:DOWN` without a result | Normalise to an exit outcome, cancel the timer |
+| Timeout arrives first | Kill the worker, record a timeout result, keep the entry until its `:DOWN` is absorbed |
+| Result, timeout or `:DOWN` for a monitor ref no longer in `active` | Ignore — this replaces the old flush |
+
+Two rules follow from cancellation, and both matter:
+
+- **Graceful `cancel/1` does not cancel the timers of active tools.** They are what bounds
+  the drain; without them one hung tool would hold the session forever.
+- **`shutdown/1` cancels the timers and kills the workers.** That is the difference between
+  the two.
+
+A slot freed by a timeout starts the next queued tool only while `:running`, never while
+`:draining`.
 
 `Executor.run/3` becomes `start` plus a `receive` loop feeding `handle/2` — blocking, with
 stage one's signature and behaviour intact and no cancellation source. `Session` feeds the
@@ -471,6 +507,13 @@ from.
 - `cancel` after completion does not change a successful outcome
 - one worker crashing does not cancel its siblings
 - one tool's timeout frees its slot
+- a result and a timeout racing: whichever the dispatcher processes first wins, the entry
+  leaves `active` exactly once, and the loser is ignored
+- a timeout and a `cancel` racing: the timed-out tool still produces a timeout outcome, and
+  draining still ends when `active` empties
+- active tools keep their deadlines through a graceful `cancel`, so one hung tool cannot
+  hold the drain open indefinitely
+- `shutdown/1` cancels the timers and kills the workers, where `cancel/1` does neither
 - the synchronous path still runs the entire queue
 - while draining, tool results reach neither the model nor the subscriber
 
@@ -493,7 +536,8 @@ not notice:
 - owner exit during a tool round: the active tool workers are dead afterwards
 - a successful request emits exactly one terminal event despite `{:EXIT, task, :normal}` and
   `{:DOWN, …, :normal}` arriving after the result
-- `terminate/2` running twice changes nothing
+- the cleanup helper invoked twice changes nothing — test the helper directly, since OTP
+  does not call one `terminate/2` twice
 
 **Races** — driven by controlled messages and barriers, never by real delays. Place
 `cancel`, the result, and the timer message into the mailbox in a chosen order and assert
