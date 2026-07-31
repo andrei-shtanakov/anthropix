@@ -10,6 +10,7 @@ Anthropix is an open-source Elixir client for the Anthropic API, providing a sim
 
 - ✅ API client fully implementing the [Anthropic API](https://docs.anthropic.com/claude/reference/getting-started-with-the-api)
 - 🧰 Tool use (function calling)
+  - Automated agent loop for tool-calling conversations
 - 🧠 Extended thinking
 - ⚡ Prompt caching
 - 📦 Message batching
@@ -94,6 +95,43 @@ stream
 ```
 
 Because the above approach builds the `t:Enumerable.t/0` by calling `receive`, using this approach inside GenServer callbacks may cause the GenServer to misbehave. Setting the `:stream` option to a `t:pid/0` returns a `t:Task.t/0` which will send messages to the specified process.
+
+## Tool calling
+
+Use `Anthropix.Agent` to automate a conversation loop where the model can request tools and you handle the results.
+
+See `Anthropix.Agent.init/3` and `Anthropix.Agent.chat/3`.
+
+```elixir
+weather =
+  Anthropix.Tool.new!(
+    name: "get_weather",
+    description: "Fetches current weather for a location.",
+    input_schema: %{
+      "type" => "object",
+      "properties" => %{"location" => %{"type" => "string"}},
+      "required" => ["location"]
+    },
+    function: &MyApp.Weather.fetch/1
+  )
+
+agent = Anthropix.Agent.init(Anthropix.init(), [weather])
+
+{:ok, result} =
+  Anthropix.Agent.chat(agent, [
+    model: "claude-3-sonnet-20240229",
+    max_tokens: 1024,
+    messages: [%{role: "user", content: "What is the weather in London?"}]
+  ])
+
+Anthropix.Agent.Result.text(result)
+```
+
+Tools in one response run concurrently, each in its own process. The process dictionary and `Logger.metadata/0` are not inherited, and an Ecto sandbox connection has to be granted to the tool process explicitly by your application.
+
+A tool that raises, throws, exits, times out or returns something other than `{:ok, result}` / `{:error, reason}` is reported back to the model as a failed tool result, and the loop carries on. Errors from the API itself are not disguised as tool failures — they come back to you.
+
+The loop gives up after `max_iterations` calls to the API, and returns an `Anthropix.Agent.Error` carrying the conversation and usage accumulated so far.
 
 ## License
 

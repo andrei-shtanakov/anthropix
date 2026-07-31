@@ -217,6 +217,63 @@ defmodule AnthropixTest do
     end
   end
 
+  describe "retries" do
+    # Anthropic reports back-pressure as 529, which is not in Req's transient
+    # list, and chat is a POST, which Req's default :safe_transient never
+    # retries. Both have to be handled for a retry to ever happen.
+    defp counting_client(statuses) do
+      {:ok, agent} = Agent.start_link(fn -> statuses end)
+
+      plug = fn conn ->
+        case Agent.get_and_update(agent, fn [s | rest] -> {s, rest} end) do
+          :ok ->
+            Mock.respond(conn, :messages)
+
+          status ->
+            conn
+            |> Plug.Conn.put_resp_header("content-type", "application/json")
+            |> Plug.Conn.send_resp(status, ~s({"error":{"type":"overloaded_error","message":"Overloaded"}}))
+        end
+      end
+
+      {Anthropix.init("test_key", plug: plug, retry_delay: 0), agent}
+    end
+
+    defp chat(client) do
+      Anthropix.chat(client, [
+        model: "claude-3-sonnet-20240229",
+        messages: [
+          %{role: "user", content: "Write a haiku about the colour of the sky."}
+        ]
+      ])
+    end
+
+    test "retries an overloaded POST and returns the eventual success" do
+      {client, agent} = counting_client([529, :ok])
+
+      assert {:ok, res} = chat(client)
+      assert res["stop_reason"] == "end_turn"
+      assert Agent.get(agent, & &1) == [], "expected the 529 to be retried"
+    end
+
+    test "gives up and reports the error once retries are exhausted" do
+      {client, _agent} = counting_client([529, 529, 529, 529])
+
+      assert {:error, %APIError{status: 529, type: "overloaded_error"}} = chat(client)
+    end
+
+    test "retries a transport timeout on a non-streaming request" do
+      assert Anthropix.retry?(Req.new(), %Req.TransportError{reason: :timeout})
+    end
+
+    test "does not retry a transport error once a stream is under way" do
+      streaming = %{Req.new() | into: fn _data, acc -> {:cont, acc} end}
+
+      refute Anthropix.retry?(streaming, %Req.TransportError{reason: :timeout}),
+             "replaying a stream would deliver duplicate events to the consumer"
+    end
+  end
+
   describe "streaming methods" do
     test "with stream: true, returns a lazy enumerable" do
       client = Mock.client(& Mock.stream(&1, :messages))
@@ -246,6 +303,72 @@ defmodule AnthropixTest do
       assert match?(%Task{}, task)
       assert {:ok, %{"content" => [%{"text" => "Here's a haiku" <> _} | _]}} = Task.await(task)
       assert Anthropix.StreamCatcher.get_state(pid) |> length() == 31
+      GenServer.stop(pid)
+    end
+
+    test "accumulates thinking deltas into the final message" do
+      {:ok, pid} = Anthropix.StreamCatcher.start_link()
+      client = Mock.client(& Mock.stream(&1, :messages_thinking))
+      assert {:ok, task} = Anthropix.chat(client, [
+        model: "claude-3-7-sonnet-20250219",
+        messages: [
+          %{role: "user", content: "How many R's are there in strawberry?"}
+        ],
+        thinking: %{type: "enabled", budget_tokens: 1024},
+        max_tokens: 2048,
+        stream: pid
+      ])
+
+      assert {:ok, res} = Task.await(task)
+      block = Enum.find(res["content"], & &1["type"] == "thinking")
+      assert block["thinking"] =~ "strawberry"
+      GenServer.stop(pid)
+    end
+
+    test "accumulates the thinking signature into the final message" do
+      {:ok, pid} = Anthropix.StreamCatcher.start_link()
+      client = Mock.client(& Mock.stream(&1, :messages_thinking))
+      assert {:ok, task} = Anthropix.chat(client, [
+        model: "claude-3-7-sonnet-20250219",
+        messages: [
+          %{role: "user", content: "How many R's are there in strawberry?"}
+        ],
+        thinking: %{type: "enabled", budget_tokens: 1024},
+        max_tokens: 2048,
+        stream: pid
+      ])
+
+      assert {:ok, res} = Task.await(task)
+      block = Enum.find(res["content"], & &1["type"] == "thinking")
+      assert String.starts_with?(block["signature"], "EuYBCkQYAiJApKyEz")
+      GenServer.stop(pid)
+    end
+
+    test "raises instead of truncating when the stream carries an error event" do
+      client = Mock.client(& Mock.stream(&1, :messages_error))
+      assert {:ok, stream} = Anthropix.chat(client, [
+        model: "claude-3-sonnet-20240229",
+        messages: [
+          %{role: "user", content: "Write a haiku about the colour of the sky."}
+        ],
+        stream: true
+      ])
+
+      assert_raise APIError, fn -> Enum.to_list(stream) end
+    end
+
+    test "returns an error when a pid stream carries an error event" do
+      {:ok, pid} = Anthropix.StreamCatcher.start_link()
+      client = Mock.client(& Mock.stream(&1, :messages_error))
+      assert {:ok, task} = Anthropix.chat(client, [
+        model: "claude-3-sonnet-20240229",
+        messages: [
+          %{role: "user", content: "Write a haiku about the colour of the sky."}
+        ],
+        stream: pid
+      ])
+
+      assert {:error, %APIError{type: "overloaded_error"}} = Task.await(task)
       GenServer.stop(pid)
     end
   end

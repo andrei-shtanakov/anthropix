@@ -100,7 +100,7 @@ defmodule Anthropix do
   which will send messages to the specified process.
   """
   use Anthropix.Schemas
-  alias Anthropix.APIError
+  alias Anthropix.{APIError, SSE}
 
   defstruct [:req]
 
@@ -251,7 +251,13 @@ defmodule Anthropix do
       {"user-agent", "anthropix/#{@version}"},
     ],
     receive_timeout: 60_000,
+    retry: &__MODULE__.retry?/2,
   ]
+
+  # Req's own transient list, plus 529, which is how the API signals
+  # back-pressure. Req's :safe_transient default would skip all of these
+  # anyway, since every generative endpoint is a POST.
+  @retry_statuses [408, 429, 500, 502, 503, 504, 529]
 
   # Current none active by default
   @default_beta_tokens []
@@ -265,6 +271,17 @@ defmodule Anthropix do
   ```
 
   If given, a keyword list of options will be passed to `Req.new/1`.
+
+  Requests are retried on 408, 429, 500, 502, 503, 504 and 529 responses, and on
+  `:timeout`, `:econnrefused` and `:closed` transport errors, using the exponential
+  backoff and `retry-after` handling built into `Req`.
+
+  Transport errors are retried only for non-streaming requests: replaying a stream
+  that has already delivered events would hand the consumer duplicates. Retryable
+  statuses are retried for streaming requests too — such a response carries an error
+  body rather than events, so there is nothing to replay.
+
+  Pass `retry: false` to switch retries off.
 
   ## Examples
 
@@ -429,6 +446,17 @@ defmodule Anthropix do
   end
 
   # Builds the request from the given params
+  @doc false
+  @spec retry?(Req.Request.t(), Req.Response.t() | Exception.t()) :: boolean()
+  def retry?(_request, %Req.Response{status: status}), do: status in @retry_statuses
+
+  # Only safe before a stream is under way - replaying the request would
+  # deliver the events the consumer has already seen a second time.
+  def retry?(%Req.Request{into: nil}, %Req.TransportError{reason: reason}),
+    do: reason in [:timeout, :econnrefused, :closed]
+
+  def retry?(_request, _exception), do: false
+
   @spec req(client(), atom(), Req.url(), keyword()) :: req_response()
   defp req(%__MODULE__{req: req}, method, url, opts) do
     opts = Keyword.merge(opts, method: method, url: url)
@@ -456,6 +484,11 @@ defmodule Anthropix do
   @spec res(req_response()) :: response()
   defp res({:ok, %Task{} = task}), do: {:ok, task}
   defp res({:ok, enum}) when is_function(enum), do: {:ok, enum}
+  # A mid-stream error arrives on an otherwise successful response, so it must
+  # be checked before the 2xx clauses or a truncated message passes as success.
+  defp res({:ok, %Req.Response{private: %{sse_error: error}}}),
+    do: {:error, APIError.exception(%{status: nil, body: %{"error" => error}})}
+
   defp res({:ok, %{status: status, body: ""} = response}) when status in 200..299,
     do: {:ok, response.body}
   defp res({:ok, %{status: status, body: body}}) when status in 200..299,
@@ -478,8 +511,6 @@ defmodule Anthropix do
     end
   end
 
-  @sse_regex ~r/event:\s*(\w+)\ndata:\s*({.+})\n/
-
   @sse_events [
     "message_start",
     "content_block_start",
@@ -487,21 +518,26 @@ defmodule Anthropix do
     "content_block_stop",
     "message_delta",
     "message_stop",
+    "error",
   ]
 
   # Returns a callback to handle streaming responses
   @spec stream_handler(pid()) :: fun()
   defp stream_handler(pid) do
     fn {:data, data}, {req, res} ->
+      # Events can be split across chunk boundaries, so whatever the previous
+      # chunk left unconsumed is carried forward on the response.
+      {events, buffer} = SSE.parse(Map.get(res.private, :sse_buffer, "") <> data)
+
       res =
-        @sse_regex
-        |> Regex.scan(data)
-        |> Enum.filter(& match?([_, event, _data] when event in @sse_events, &1))
-        |> Enum.map(fn [_, _event, data] -> Jason.decode!(data) end)
+        events
+        |> Enum.filter(fn {event, _data} -> event in @sse_events end)
+        |> Enum.map(fn {_event, data} -> Jason.decode!(data) end)
         |> Enum.reduce(res, fn data, res ->
           Process.send(pid, {self(), {:data, data}}, [])
           stream_merge(res, data)
         end)
+        |> Req.Response.put_private(:sse_buffer, buffer)
 
       {:cont, {req, res}}
     end
@@ -523,6 +559,26 @@ defmodule Anthropix do
       update_in(body, ["content"], fn content ->
         List.update_at(content, i, fn block ->
           update_in(block, ["text"], & &1 <> delta["text"])
+        end)
+      end)
+    end)
+  end
+
+  defp stream_merge(res, %{"type" => "content_block_delta", "index" => i, "delta" => %{"type" => "thinking_delta"} = delta}) do
+    update_in(res.body, fn body ->
+      update_in(body, ["content"], fn content ->
+        List.update_at(content, i, fn block ->
+          update_in(block, ["thinking"], & (&1 || "") <> delta["thinking"])
+        end)
+      end)
+    end)
+  end
+
+  defp stream_merge(res, %{"type" => "content_block_delta", "index" => i, "delta" => %{"type" => "signature_delta"} = delta}) do
+    update_in(res.body, fn body ->
+      update_in(body, ["content"], fn content ->
+        List.update_at(content, i, fn block ->
+          update_in(block, ["signature"], & (&1 || "") <> delta["signature"])
         end)
       end)
     end)
@@ -563,11 +619,19 @@ defmodule Anthropix do
     end)
   end
 
+  defp stream_merge(res, %{"type" => "error", "error" => error}),
+    do: Req.Response.put_private(res, :sse_error, error)
+
   defp stream_merge(res, _data), do: res
 
   # Recieve messages into a stream
   defp stream_next(%Task{pid: pid, ref: ref} = task) do
     receive do
+      # The response status is 200 - the failure is reported mid-stream, so it
+      # has to surface here rather than silently truncating the stream.
+      {^pid, {:data, %{"type" => "error", "error" => error}}} ->
+        raise APIError.exception(%{status: nil, body: %{"error" => error}})
+
       {^pid, {:data, data}} ->
         {[data], task}
 
