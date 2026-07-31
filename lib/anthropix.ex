@@ -600,8 +600,15 @@ defmodule Anthropix do
     end)
   end
 
-  defp stream_merge(res, %{"type" => "message_delta", "delta" => delta}),
-    do: update_in(res.body, & Map.merge(&1, delta))
+  defp stream_merge(res, %{"type" => "message_delta", "delta" => delta} = event) do
+    update_in(res.body, fn body ->
+      body
+      |> Map.merge(delta)
+      |> Map.update("usage", Map.get(event, "usage", %{}), fn usage ->
+        merge_stream_usage(usage, Map.get(event, "usage", %{}))
+      end)
+    end)
+  end
 
   defp stream_merge(res, %{"type" => "content_block_stop", "index" => i}) do
     update_in(res.body, fn body ->
@@ -623,6 +630,18 @@ defmodule Anthropix do
     do: Req.Response.put_private(res, :sse_error, error)
 
   defp stream_merge(res, _data), do: res
+
+  # The usage on a message_delta event is a cumulative snapshot, not an
+  # increment: every field it carries already includes what message_start
+  # reported. So present keys overwrite, and absent ones — only output_tokens
+  # is required by the API — keep their earlier value.
+  #
+  # This is the opposite of Anthropix.Agent.Machine.sum_turn_usage/2, which adds,
+  # because separate responses each report their own counters. Adding here would
+  # double-count; overwriting there would lose every turn but the last.
+  defp merge_stream_usage(previous, current) do
+    Map.merge(previous, current)
+  end
 
   # Recieve messages into a stream
   defp stream_next(%Task{pid: pid, ref: ref} = task) do

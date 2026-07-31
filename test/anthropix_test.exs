@@ -371,6 +371,50 @@ defmodule AnthropixTest do
       assert {:error, %APIError{type: "overloaded_error"}} = Task.await(task)
       GenServer.stop(pid)
     end
+
+    test "takes the final usage counters from the message_delta event" do
+      {:ok, pid} = Anthropix.StreamCatcher.start_link()
+      client = Mock.client(&Mock.stream(&1, :messages))
+
+      assert {:ok, task} =
+               Anthropix.chat(client,
+                 model: "claude-3-sonnet-20240229",
+                 messages: [%{role: "user", content: "Write a haiku."}],
+                 stream: pid
+               )
+
+      assert {:ok, response} = Task.await(task)
+
+      # message_start reports a provisional output_tokens; message_delta carries
+      # the final count at the event's top level, outside "delta".
+      assert response["usage"]["output_tokens"] == 34
+      # Fields absent from the delta's usage must survive from message_start.
+      assert response["usage"]["input_tokens"] == 18
+      GenServer.stop(pid)
+    end
+
+    test "the streamed response matches the synchronous one" do
+      {:ok, pid} = Anthropix.StreamCatcher.start_link()
+      params = [model: "claude-3-haiku-20240307", messages: [%{role: "user", content: "hi"}]]
+
+      {:ok, task} =
+        Anthropix.chat(Mock.client(&Mock.stream(&1, :messages_tools)), params ++ [stream: pid])
+
+      {:ok, streamed} = Task.await(task)
+      {:ok, sync} = Anthropix.chat(Mock.client(&Mock.respond(&1, :messages_tools)), params)
+
+      assert streamed["stop_reason"] == sync["stop_reason"]
+      assert streamed["usage"] == sync["usage"]
+
+      # tool_use input is assembled from input_json_delta fragments on the
+      # streaming path and arrives whole on the synchronous one.
+      streamed_tool = Enum.find(streamed["content"], &(&1["type"] == "tool_use"))
+      sync_tool = Enum.find(sync["content"], &(&1["type"] == "tool_use"))
+      assert streamed_tool["input"] == sync_tool["input"]
+      assert streamed_tool["name"] == sync_tool["name"]
+
+      GenServer.stop(pid)
+    end
   end
 
 end
