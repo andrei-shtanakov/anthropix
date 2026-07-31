@@ -122,6 +122,15 @@ Options are a separate argument, not part of `params`: `params` is validated
 against the `Anthropix.chat/2` schema and NimbleOptions would reject unknown
 keys. `chat/3` merges call-level options over agent-level ones.
 
+The two functions validate options differently, on purpose. `init/3` is a
+configuration constructor: it validates with `NimbleOptions.validate!/2` and
+raises `%NimbleOptions.ValidationError{}`, because a malformed agent is a
+programming error at wiring time, and the `Agent.t()` return type stays clean.
+`chat/3` is a runtime call: an invalid option comes back as
+`{:error, %Agent.Error{reason: %NimbleOptions.ValidationError{}}}` with
+`iterations: 0`, `messages: []`, `usage: %{}` and `response: nil` — no work was
+done, and the envelope reports exactly that.
+
 `Tool.new/1` validates with NimbleOptions, following the existing
 `Anthropix.Schemas` pattern, plus a custom check that `function` has arity 1.
 Errors are `%NimbleOptions.ValidationError{}` — this project has no Ecto.
@@ -214,13 +223,19 @@ task =
 
 case Task.yield(task, tool.timeout) || Task.shutdown(task, :brutal_kill) do
   {:ok, outcome} -> outcome
+  {:exit, reason} -> {:exit, reason}
   nil -> {:timeout, tool.timeout}
 end
 ```
 
-The inner function catches everything, so the tool never crashes the task and
-`Task.async/1`'s link never fires — failures come back as ordinary values.
-Only a genuine timeout reaches `Task.shutdown/2`.
+The inner function catches the failure modes a tool can raise on its own, so in
+the ordinary case the task does not crash and `Task.async/1`'s link never fires
+— failures come back as ordinary values. It is not a guarantee against every
+exit: a kill signal delivered from outside, `Process.exit(pid, :kill)`, or the
+task being brought down by something it is itself linked to are not catchable
+inside the function. Those surface as `{:exit, reason}` from `Task.yield/2`,
+which is why that branch exists — without it the stream worker would die with a
+`CaseClauseError` instead of reporting a tool failure.
 
 A `Task.Supervisor`-based coordinator was rejected: anthropix has no
 supervision tree today (`application/0` declares only `extra_applications`), and
