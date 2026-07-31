@@ -41,7 +41,7 @@ defmodule Anthropix.Agent do
   alias Anthropix.Agent.{Error, Loop, Result}
   alias Anthropix.Tool
 
-  schema :agent_options, [
+  schema(:agent_options,
     max_iterations: [
       type: :pos_integer,
       default: 10,
@@ -52,16 +52,16 @@ defmodule Anthropix.Agent do
       default: nil,
       doc: "Tools to run at once. Defaults to every call in the current response."
     ]
-  ]
+  )
 
   defstruct [:client, tools: [], options: []]
 
   @typedoc "Agent struct"
   @type t() :: %__MODULE__{
-    client: Anthropix.client(),
-    tools: [Tool.t()],
-    options: keyword()
-  }
+          client: Anthropix.client(),
+          tools: [Tool.t()],
+          options: keyword()
+        }
 
   @doc """
   Builds an agent from a client and a list of tools.

@@ -8,10 +8,10 @@ defmodule Anthropix.Agent.Result do
 
   @typedoc "Agent result"
   @type t() :: %__MODULE__{
-    messages: [map()],
-    usage: map(),
-    response: map()
-  }
+          messages: [map()],
+          usage: map(),
+          response: map()
+        }
 
   @doc """
   Joins the text of every `text` block in the final response.

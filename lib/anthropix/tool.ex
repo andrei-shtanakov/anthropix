@@ -14,7 +14,7 @@ defmodule Anthropix.Tool do
   """
   use Anthropix.Schemas
 
-  schema :tool, [
+  schema(:tool,
     name: [
       type: :string,
       required: true,
@@ -40,18 +40,18 @@ defmodule Anthropix.Tool do
       default: 30_000,
       doc: "Milliseconds this tool may run before it is killed."
     ]
-  ]
+  )
 
   defstruct [:name, :description, :input_schema, :function, timeout: 30_000]
 
   @typedoc "Tool struct"
   @type t() :: %__MODULE__{
-    name: String.t(),
-    description: String.t(),
-    input_schema: map(),
-    function: (map() -> {:ok, term()} | {:error, term()}),
-    timeout: pos_integer()
-  }
+          name: String.t(),
+          description: String.t(),
+          input_schema: map(),
+          function: (map() -> {:ok, term()} | {:error, term()}),
+          timeout: pos_integer()
+        }
 
   @doc """
   Builds a tool.

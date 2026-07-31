@@ -124,7 +124,12 @@ defmodule Anthropix.Agent.LoopTest do
   describe "run/4 iteration budget" do
     test "stops with max_iterations and reports the calls made" do
       assert {:error, %Error{reason: :max_iterations} = error} =
-               Loop.run(client(:always_tools), params(), [weather_tool()], opts(max_iterations: 3))
+               Loop.run(
+                 client(:always_tools),
+                 params(),
+                 [weather_tool()],
+                 opts(max_iterations: 3)
+               )
 
       assert error.iterations == 3
     end
@@ -141,7 +146,12 @@ defmodule Anthropix.Agent.LoopTest do
 
     test "carries the work done so far on the error" do
       assert {:error, error} =
-               Loop.run(client(:always_tools), params(), [weather_tool()], opts(max_iterations: 2))
+               Loop.run(
+                 client(:always_tools),
+                 params(),
+                 [weather_tool()],
+                 opts(max_iterations: 2)
+               )
 
       assert error.usage["input_tokens"] == 10
       assert length(error.messages) > 1

@@ -10,7 +10,9 @@ defmodule Anthropix.Agent.ErrorTest do
 
     test "formats inconsistent_response reason" do
       error = %Error{reason: :inconsistent_response}
-      assert Exception.message(error) == "the API returned a response the agent loop cannot act on"
+
+      assert Exception.message(error) ==
+               "the API returned a response the agent loop cannot act on"
     end
 
     test "formats APIError reason" do
@@ -19,6 +21,7 @@ defmodule Anthropix.Agent.ErrorTest do
         type: "internal_error",
         message: "Server error"
       }
+
       error = %Error{reason: api_error}
       message = Exception.message(error)
       assert String.starts_with?(message, "the agent loop failed:")

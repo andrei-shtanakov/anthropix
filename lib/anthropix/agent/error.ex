@@ -14,12 +14,12 @@ defmodule Anthropix.Agent.Error do
 
   @typedoc "Agent error"
   @type t() :: %__MODULE__{
-    reason: :max_iterations | :inconsistent_response | Anthropix.APIError.t() | term(),
-    iterations: non_neg_integer(),
-    messages: [map()],
-    usage: map(),
-    response: map() | nil
-  }
+          reason: :max_iterations | :inconsistent_response | Anthropix.APIError.t() | term(),
+          iterations: non_neg_integer(),
+          messages: [map()],
+          usage: map(),
+          response: map() | nil
+        }
 
   @impl true
   def message(%__MODULE__{reason: :max_iterations, iterations: iterations}),
