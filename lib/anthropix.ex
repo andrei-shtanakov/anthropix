@@ -272,11 +272,16 @@ defmodule Anthropix do
 
   If given, a keyword list of options will be passed to `Req.new/1`.
 
-  Requests are retried on 408, 429, 500, 502, 503, 504 and 529 responses, and
-  on connection timeouts, using the exponential backoff and `retry-after`
-  handling built into `Req`. Streaming requests are not retried once the
-  connection has been established, as replaying one would deliver duplicate
-  events. Pass `retry: false` to switch retries off.
+  Requests are retried on 408, 429, 500, 502, 503, 504 and 529 responses, and on
+  `:timeout`, `:econnrefused` and `:closed` transport errors, using the exponential
+  backoff and `retry-after` handling built into `Req`.
+
+  Transport errors are retried only for non-streaming requests: replaying a stream
+  that has already delivered events would hand the consumer duplicates. Retryable
+  statuses are retried for streaming requests too — such a response carries an error
+  body rather than events, so there is nothing to replay.
+
+  Pass `retry: false` to switch retries off.
 
   ## Examples
 
