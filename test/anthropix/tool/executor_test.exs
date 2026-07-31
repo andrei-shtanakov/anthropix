@@ -26,5 +26,10 @@ defmodule Anthropix.Tool.ExecutorTest do
     test "reports a pid as not encodable" do
       assert {:error, :not_json_encodable} = Executor.encode_content(self())
     end
+
+    test "rescues from exceptions during encoding" do
+      # Improper list [1 | 2] raises FunctionClauseError in Jason.encode/1
+      assert {:error, :not_json_encodable} = Executor.encode_content([1 | 2])
+    end
   end
 end
