@@ -7,7 +7,7 @@ Stage: two of two. Stage one is
 
 ## Scope
 
-A supervised, owner-linked `GenServer` session that runs the same agent conversation
+An owner-linked `GenServer` session that runs the same agent conversation
 as stage one, but streams it: token deltas as the model produces them, lifecycle events
 as tools are called and answered, cancellation, and a request deadline. One session
 serves one owner — typically one LiveView tab.
@@ -364,25 +364,72 @@ terminal transition processed wins and every later message is discarded by ref. 
 
 ## Process model
 
-The session sets `Process.flag(:trap_exit, true)` and keeps the owner explicitly:
+The session sets `Process.flag(:trap_exit, true)` and keeps the owner and everything it
+owns explicitly:
 
 ```elixir
-%Session{owner: pid(), stream_task: Task.t() | nil, ...}
+%Session{
+  owner: pid(),
+  stream_task: Task.t() | nil,
+  workers: [pid()],          # active tool workers held by the dispatcher
+  ...
+}
 ```
-
-| Signal | Response |
-| --- | --- |
-| `{:EXIT, owner, reason}` | Hard cleanup: terminate the session and every worker it owns |
-| `{:EXIT, task_pid, reason}` | The current API round failed. Terminal `%Agent.Error{reason: reason}` for this ref. The session lives |
-| `{:EXIT, other, reason}` | An internal defect. Do not mask it blindly |
-| `{:DOWN, _, _, _, _}` after the Task's result | Ordinary bookkeeping cleanup, never a terminal transition |
 
 `Task.async` links inside `Anthropix.chat/2`, so unlinking after `%Task{}` is returned
 leaves a race: the task can crash before the unlink runs. `trap_exit` closes that window
-because it applies from the moment the flag is set. The link is kept deliberately — it
-still guarantees the direction session → task, so a session that dies abnormally does not
-leave a stream running. `trap_exit` converts only the task → session direction into a
-message.
+because it applies from the moment the flag is set, and it converts the task → session
+direction into an ordinary message.
+
+### Cleanup is explicit, not a consequence of the link
+
+The link does **not** give session → task cleanup, for two reasons.
+
+A link is symmetric and `trap_exit` changes only how an *incoming* signal is handled. And a
+session terminating with reason `:normal` does not kill the linked task at all — an
+untrapped process ignores a `:normal` exit signal. Stopping the session cleanly would leave
+the stream running.
+
+Tools are worse: `Dispatcher` starts them with `spawn_monitor`, so they are never linked to
+the session in the first place. A session that dies for any reason leaves its tool workers
+running with no deadline enforcer alive. This is stage one's documented `spawn_monitor`
+consequence becoming load-bearing.
+
+So cleanup is written out:
+
+- the session holds the active `%Task{}` and the dispatcher's active worker pids
+- an owner exit triggers hard cleanup **before** the session stops
+- cleanup calls `Task.shutdown(stream_task, :brutal_kill)` and kills the active tool workers
+- `terminate/2` repeats the same cleanup, idempotently
+- `Dispatcher` exposes an internal `shutdown/1`, distinct from the graceful `cancel/1`:
+  `cancel/1` drains, `shutdown/1` kills
+
+Stated honestly: `terminate/2` is best effort. If the session itself is killed with `:kill`
+it never runs, and there is no absolute cleanup guarantee without a separate supervising or
+coordinating process — which this stage does not add.
+
+### Signal handling
+
+A **successful** request under `trap_exit` delivers three messages, in this order —
+verified against the running code:
+
+```
+{task.ref, result}
+{:EXIT, task_pid, :normal}
+{:DOWN, ref, :process, task_pid, :normal}
+```
+
+So the task's exit is not evidence of failure; only its *absence of a result* is.
+
+| Signal | Response |
+| --- | --- |
+| `{:EXIT, owner, _reason}` | Hard cleanup, then stop — for any reason, `:normal` included |
+| `{task.ref, result}` | Process it and mark the task finished |
+| `{:EXIT, task_pid, _}` or `{:DOWN, …}` **after** a result | Bookkeeping only |
+| `{:EXIT, task_pid, reason}` or `{:DOWN, …}` **without** a result | The current round failed: terminal `%Agent.Error{reason: reason}` for this ref, session lives |
+| `{:EXIT, other, reason}` | An internal defect. Do not mask it blindly |
+
+The terminal state admits no second event whatever order the cleanup messages arrive in.
 
 An unexpected task crash becomes a terminal error for the current ref. It is not a tool
 failure and does not kill the session.
@@ -436,7 +483,17 @@ checked by draining the subscriber's mailbox.
 
 **Session** — sequential messages accumulating history; `{:error, :busy}` while draining;
 cancellation in each of three phases (during SSE, during tools, between rounds); the
-deadline; owner death taking the workers with it.
+deadline.
+
+**Cleanup** — its own group, because the link does not provide it and a passing suite would
+not notice:
+
+- owner exit with reason `:normal` during an SSE request: the stream task is dead afterwards
+- owner exit with an abnormal reason during an SSE request: the same
+- owner exit during a tool round: the active tool workers are dead afterwards
+- a successful request emits exactly one terminal event despite `{:EXIT, task, :normal}` and
+  `{:DOWN, …, :normal}` arriving after the result
+- `terminate/2` running twice changes nothing
 
 **Races** — driven by controlled messages and barriers, never by real delays. Place
 `cancel`, the result, and the timer message into the mailbox in a chosen order and assert
