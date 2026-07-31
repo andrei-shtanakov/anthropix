@@ -145,7 +145,12 @@ defmodule Anthropix.Mock do
           "input" => %{"location" => "London"}
         }
       ],
-      "usage" => %{"input_tokens" => 10, "output_tokens" => 5}
+      "usage" => %{
+        "input_tokens" => 10,
+        "output_tokens" => 5,
+        "service_tier" => "standard",
+        "cache_creation" => %{"ephemeral_5m_input_tokens" => 0}
+      }
     },
 
     {:agent, :one_round, 3} => %{
@@ -159,7 +164,9 @@ defmodule Anthropix.Mock do
       "usage" => %{
         "input_tokens" => 20,
         "output_tokens" => 7,
-        "cache_read_input_tokens" => 3
+        "cache_read_input_tokens" => 3,
+        "service_tier" => "standard",
+        "cache_creation" => %{"ephemeral_5m_input_tokens" => 42}
       }
     },
 

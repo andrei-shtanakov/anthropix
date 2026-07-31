@@ -153,5 +153,17 @@ defmodule Anthropix.Agent.LoopTest do
       assert result.usage["output_tokens"] == 12
       assert result.usage["cache_read_input_tokens"] == 3
     end
+
+    test "non-numeric usage fields take the later turn's value instead of summing" do
+      assert {:ok, result} = Loop.run(client(:one_round), params(), [weather_tool()], opts())
+
+      # Both turns report "standard" - a numeric sum would raise, and a naive
+      # non-numeric merge happens to agree with "keep the later value" here,
+      # so the colliding nested map below is what actually distinguishes them.
+      assert result.usage["service_tier"] == "standard"
+      # Colliding non-numeric values are replaced by the later turn's value,
+      # never summed or merged - turn 1 said 0, turn 3 said 42.
+      assert result.usage["cache_creation"] == %{"ephemeral_5m_input_tokens" => 42}
+    end
   end
 end
