@@ -131,6 +131,24 @@ defmodule Anthropix.Mock do
   }
 
   @stream_mocks %{
+    # A stream that starts normally and then fails part-way through, which the
+    # API signals with an `error` event rather than a non-2xx status.
+    messages_error: [
+      %{"type" => "message_start", "message" => %{
+        "content" => [],
+        "id" => "msg_01AgC6AM5riFWbgj1ZoSgD1b",
+        "model" => "claude-3-sonnet-20240229",
+        "role" => "assistant",
+        "stop_reason" => nil,
+        "stop_sequence" => nil,
+        "type" => "message",
+        "usage" => %{"input_tokens" => 18, "output_tokens" => 1}
+      }},
+      %{"type" => "content_block_start", "index" => 0, "content_block" => %{"type" => "text", "text" => ""}},
+      %{"type" => "content_block_delta", "index" => 0, "delta" => %{"type" => "text_delta", "text" => "Blue canvas"}},
+      %{"type" => "error", "error" => %{"type" => "overloaded_error", "message" => "Overloaded"}},
+    ],
+
     messages: [
       %{"type" => "message_start", "message" => %{
         "content" => [],

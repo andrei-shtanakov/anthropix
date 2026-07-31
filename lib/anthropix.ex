@@ -456,6 +456,11 @@ defmodule Anthropix do
   @spec res(req_response()) :: response()
   defp res({:ok, %Task{} = task}), do: {:ok, task}
   defp res({:ok, enum}) when is_function(enum), do: {:ok, enum}
+  # A mid-stream error arrives on an otherwise successful response, so it must
+  # be checked before the 2xx clauses or a truncated message passes as success.
+  defp res({:ok, %Req.Response{private: %{sse_error: error}}}),
+    do: {:error, APIError.exception(%{status: nil, body: %{"error" => error}})}
+
   defp res({:ok, %{status: status, body: ""} = response}) when status in 200..299,
     do: {:ok, response.body}
   defp res({:ok, %{status: status, body: body}}) when status in 200..299,
@@ -485,6 +490,7 @@ defmodule Anthropix do
     "content_block_stop",
     "message_delta",
     "message_stop",
+    "error",
   ]
 
   # Returns a callback to handle streaming responses
@@ -540,6 +546,16 @@ defmodule Anthropix do
     end)
   end
 
+  defp stream_merge(res, %{"type" => "content_block_delta", "index" => i, "delta" => %{"type" => "signature_delta"} = delta}) do
+    update_in(res.body, fn body ->
+      update_in(body, ["content"], fn content ->
+        List.update_at(content, i, fn block ->
+          update_in(block, ["signature"], & (&1 || "") <> delta["signature"])
+        end)
+      end)
+    end)
+  end
+
   defp stream_merge(res, %{"type" => "content_block_delta", "index" => i, "delta" => %{"type" => "input_json_delta"} = delta}) do
     update_in(res.body, fn body ->
       update_in(body, ["content"], fn content ->
@@ -575,11 +591,19 @@ defmodule Anthropix do
     end)
   end
 
+  defp stream_merge(res, %{"type" => "error", "error" => error}),
+    do: Req.Response.put_private(res, :sse_error, error)
+
   defp stream_merge(res, _data), do: res
 
   # Recieve messages into a stream
   defp stream_next(%Task{pid: pid, ref: ref} = task) do
     receive do
+      # The response status is 200 - the failure is reported mid-stream, so it
+      # has to surface here rather than silently truncating the stream.
+      {^pid, {:data, %{"type" => "error", "error" => error}}} ->
+        raise APIError.exception(%{status: nil, body: %{"error" => error}})
+
       {^pid, {:data, data}} ->
         {[data], task}
 

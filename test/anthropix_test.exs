@@ -267,6 +267,53 @@ defmodule AnthropixTest do
       assert block["thinking"] =~ "strawberry"
       GenServer.stop(pid)
     end
+
+    test "accumulates the thinking signature into the final message" do
+      {:ok, pid} = Anthropix.StreamCatcher.start_link()
+      client = Mock.client(& Mock.stream(&1, :messages_thinking))
+      assert {:ok, task} = Anthropix.chat(client, [
+        model: "claude-3-7-sonnet-20250219",
+        messages: [
+          %{role: "user", content: "How many R's are there in strawberry?"}
+        ],
+        thinking: %{type: "enabled", budget_tokens: 1024},
+        max_tokens: 2048,
+        stream: pid
+      ])
+
+      assert {:ok, res} = Task.await(task)
+      block = Enum.find(res["content"], & &1["type"] == "thinking")
+      assert String.starts_with?(block["signature"], "EuYBCkQYAiJApKyEz")
+      GenServer.stop(pid)
+    end
+
+    test "raises instead of truncating when the stream carries an error event" do
+      client = Mock.client(& Mock.stream(&1, :messages_error))
+      assert {:ok, stream} = Anthropix.chat(client, [
+        model: "claude-3-sonnet-20240229",
+        messages: [
+          %{role: "user", content: "Write a haiku about the colour of the sky."}
+        ],
+        stream: true
+      ])
+
+      assert_raise APIError, fn -> Enum.to_list(stream) end
+    end
+
+    test "returns an error when a pid stream carries an error event" do
+      {:ok, pid} = Anthropix.StreamCatcher.start_link()
+      client = Mock.client(& Mock.stream(&1, :messages_error))
+      assert {:ok, task} = Anthropix.chat(client, [
+        model: "claude-3-sonnet-20240229",
+        messages: [
+          %{role: "user", content: "Write a haiku about the colour of the sky."}
+        ],
+        stream: pid
+      ])
+
+      assert {:error, %APIError{type: "overloaded_error"}} = Task.await(task)
+      GenServer.stop(pid)
+    end
   end
 
 end
