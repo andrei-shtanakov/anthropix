@@ -54,6 +54,49 @@ defmodule Anthropix.Agent.LoopTest do
       assert Result.text(result) == "London 15, Paris 18."
       assert length(result.messages) == 6
     end
+
+    test "pins system, model, tools and stream on every round, not just the first" do
+      test_pid = self()
+
+      capture = fn conn ->
+        parser_opts = Plug.Parsers.init(parsers: [:json], json_decoder: Jason)
+        parsed = Plug.Parsers.call(conn, parser_opts)
+        send(test_pid, {:request, parsed.body_params})
+        Mock.respond(conn, {:agent, :two_rounds})
+      end
+
+      client = Anthropix.init("test_key", plug: capture, retry_delay: 0)
+
+      round_params =
+        Keyword.merge(params(),
+          system: "Be terse.",
+          tools: [
+            %{
+              name: "get_weather",
+              description: "Fetches the weather.",
+              input_schema: %{"type" => "object"}
+            }
+          ],
+          stream: false
+        )
+
+      assert {:ok, _result} = Loop.run(client, round_params, [weather_tool()], opts())
+
+      assert_receive {:request, first}, 1_000
+      assert_receive {:request, second}, 1_000
+      assert_receive {:request, _third}, 1_000
+
+      # Every round, not only the first, must carry the full request shape -
+      # `Keyword.put(params, :messages, state.messages)` at loop.ex:25 is what
+      # keeps model/system/tools/stream alive across rounds.
+      assert second["system"] == "Be terse."
+      assert second["model"] == "claude-3-sonnet-20240229"
+      assert [%{"name" => "get_weather"}] = second["tools"]
+      assert second["stream"] == false
+
+      assert first["system"] == "Be terse."
+      assert first["model"] == "claude-3-sonnet-20240229"
+    end
   end
 
   describe "run/4 protocol errors" do
