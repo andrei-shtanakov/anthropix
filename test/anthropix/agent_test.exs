@@ -120,5 +120,43 @@ defmodule Anthropix.AgentTest do
       assert error.usage == %{}
       assert error.response == nil
     end
+
+    test "max_concurrency set on init/3 travels down to the executor" do
+      test_pid = self()
+
+      blocking_tool =
+        Anthropix.Tool.new!(
+          name: "get_weather",
+          description: "Fetches the weather.",
+          input_schema: %{"type" => "object"},
+          function: fn input ->
+            id = input["location"]
+            send(test_pid, {:started, id, self()})
+
+            receive do
+              :release -> {:ok, id}
+            after
+              2_000 -> {:error, :never_released}
+            end
+          end
+        )
+
+      client =
+        Anthropix.init("test_key", plug: &Mock.respond(&1, {:agent, :two_tools}), retry_delay: 0)
+
+      agent = Agent.init(client, [blocking_tool], max_concurrency: 1)
+      runner = Task.async(fn -> Agent.chat(agent, params()) end)
+
+      # The response carries two tool_use blocks; with max_concurrency: 1 the
+      # second must not start until the first is released.
+      assert_receive {:started, "London", pid_a}, 1_000
+      refute_receive {:started, _id, _pid}, 200
+      send(pid_a, :release)
+
+      assert_receive {:started, "Paris", pid_b}, 1_000
+      send(pid_b, :release)
+
+      assert {:ok, %Result{}} = Task.await(runner)
+    end
   end
 end

@@ -197,6 +197,47 @@ defmodule Anthropix.Tool.ExecutorTest do
                Task.await(runner)
     end
 
+    test "max_concurrency: 1 runs tools one at a time" do
+      test_pid = self()
+
+      blocking = fn id ->
+        fn _input ->
+          send(test_pid, {:started, id, self()})
+
+          receive do
+            :release -> {:ok, id}
+          after
+            2_000 -> {:error, :never_released}
+          end
+        end
+      end
+
+      tools = [
+        tool("a", blocking.("a")),
+        tool("b", blocking.("b")),
+        tool("c", blocking.("c"))
+      ]
+
+      uses = [tool_use("t1", "a"), tool_use("t2", "b"), tool_use("t3", "c")]
+      runner = Task.async(fn -> Executor.run(uses, tools, max_concurrency: 1) end)
+
+      # Only one tool may be running at a time - the next one must not start
+      # until the current one is released.
+      assert_receive {:started, "a", pid_a}, 1_000
+      refute_receive {:started, _id, _pid}, 200
+      send(pid_a, :release)
+
+      assert_receive {:started, "b", pid_b}, 1_000
+      refute_receive {:started, _id, _pid}, 200
+      send(pid_b, :release)
+
+      assert_receive {:started, "c", pid_c}, 1_000
+      send(pid_c, :release)
+
+      assert [%{"content" => "a"}, %{"content" => "b"}, %{"content" => "c"}] =
+               Task.await(runner)
+    end
+
     test "keeps results aligned with tool_use ids when tools finish out of order" do
       tools = [
         tool("slow", fn _ -> Process.sleep(100) && {:ok, "slow"} end),
