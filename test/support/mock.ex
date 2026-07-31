@@ -127,7 +127,130 @@ defmodule Anthropix.Mock do
       "type" => "message_batch"
     },
 
-    :batch_results => "{\"custom_id\":\"foo\",\"result\":{\"type\":\"succeeded\",\"message\":{\"id\":\"msg_01Dumy2zp6ymYzsHjJ5xEpdw\",\"type\":\"message\",\"role\":\"assistant\",\"model\":\"claude-3-haiku-20240307\",\"content\":[{\"type\":\"text\",\"text\":\"The sky appears blue for a few key reasons:\\n\\n1. Scattering of sunlight by the atmosphere - As sunlight passes through the Earth's atmosphere, the shorter wavelengths of light (the blues and violets) get scattered more by the gas molecules in the air than the longer wavelengths (the reds and oranges). This selective scattering of the blue wavelengths is known as Rayleigh scattering, named after the physicist John Rayleigh.\\n\\n2. Composition of the atmosphere - The Earth's atmosphere is composed mainly of nitrogen and oxygen molecules. These molecules are just the right size to efficiently scatter the shorter blue wavelengths of sunlight, making the sky appear blue.\\n\\n3. Perception by the human eye - The human eye is more sensitive to the blue wavelengths, so the scattered blue light appears more dominant and vibrant to our eyes compared to the other scattered wavelengths.\\n\\nSo in summary, it is the physical process of Rayleigh scattering combined with the composition of the atmosphere and the human visual perception that makes the sky appear blue. The effect is most pronounced during the day when the sun's light is passing through more of the atmosphere.\"}],\"stop_reason\":\"end_turn\",\"stop_sequence\":null,\"usage\":{\"input_tokens\":13,\"cache_creation_input_tokens\":0,\"cache_read_input_tokens\":0,\"output_tokens\":259}}}}\n{\"custom_id\":\"bar\",\"result\":{\"type\":\"succeeded\",\"message\":{\"id\":\"msg_01BFAMXhx5nZEbbKyVqdzvQ1\",\"type\":\"message\",\"role\":\"assistant\",\"model\":\"claude-3-haiku-20240307\",\"content\":[{\"type\":\"text\",\"text\":\"There are a few reasons why the sea appears blue in color:\\n\\n1. Light Scattering - The main reason is the way light interacts with water molecules. When sunlight hits the water, the shorter wavelengths of light (blues and violets) get scattered more easily by the water molecules. This preferential scattering of blue light is known as the Rayleigh scattering effect, and it's the same phenomenon that makes the sky appear blue.\\n\\n2. Water Absorption - Water absorbs more of the longer wavelengths of the visible spectrum (reds and yellows) compared to the shorter blue wavelengths. This selective absorption contributes to the overall blue appearance.\\n\\n3. Pigments - Certain pigments and dissolved organic matter in ocean water can also influence the perceived color. Phytoplankton and other dissolved organic compounds can give the water a greenish or brownish tint in some areas.\\n\\n4. Depth and Clarity - The deeper and clearer the water, the more pronounced the blue color appears. Shallow waters or waters with a lot of suspended sediment tend to appear more green or turquoise.\\n\\nSo in summary, it is primarily the way water interacts with and absorbs different wavelengths of sunlight that gives the ocean its characteristic blue hue. The precise shade can vary depending on local conditions and composition of the water.\"}],\"stop_reason\":\"end_turn\",\"stop_sequence\":null,\"usage\":{\"input_tokens\":13,\"cache_creation_input_tokens\":0,\"cache_read_input_tokens\":0,\"output_tokens\":298}}}}"
+    :batch_results => "{\"custom_id\":\"foo\",\"result\":{\"type\":\"succeeded\",\"message\":{\"id\":\"msg_01Dumy2zp6ymYzsHjJ5xEpdw\",\"type\":\"message\",\"role\":\"assistant\",\"model\":\"claude-3-haiku-20240307\",\"content\":[{\"type\":\"text\",\"text\":\"The sky appears blue for a few key reasons:\\n\\n1. Scattering of sunlight by the atmosphere - As sunlight passes through the Earth's atmosphere, the shorter wavelengths of light (the blues and violets) get scattered more by the gas molecules in the air than the longer wavelengths (the reds and oranges). This selective scattering of the blue wavelengths is known as Rayleigh scattering, named after the physicist John Rayleigh.\\n\\n2. Composition of the atmosphere - The Earth's atmosphere is composed mainly of nitrogen and oxygen molecules. These molecules are just the right size to efficiently scatter the shorter blue wavelengths of sunlight, making the sky appear blue.\\n\\n3. Perception by the human eye - The human eye is more sensitive to the blue wavelengths, so the scattered blue light appears more dominant and vibrant to our eyes compared to the other scattered wavelengths.\\n\\nSo in summary, it is the physical process of Rayleigh scattering combined with the composition of the atmosphere and the human visual perception that makes the sky appear blue. The effect is most pronounced during the day when the sun's light is passing through more of the atmosphere.\"}],\"stop_reason\":\"end_turn\",\"stop_sequence\":null,\"usage\":{\"input_tokens\":13,\"cache_creation_input_tokens\":0,\"cache_read_input_tokens\":0,\"output_tokens\":259}}}}\n{\"custom_id\":\"bar\",\"result\":{\"type\":\"succeeded\",\"message\":{\"id\":\"msg_01BFAMXhx5nZEbbKyVqdzvQ1\",\"type\":\"message\",\"role\":\"assistant\",\"model\":\"claude-3-haiku-20240307\",\"content\":[{\"type\":\"text\",\"text\":\"There are a few reasons why the sea appears blue in color:\\n\\n1. Light Scattering - The main reason is the way light interacts with water molecules. When sunlight hits the water, the shorter wavelengths of light (blues and violets) get scattered more easily by the water molecules. This preferential scattering of blue light is known as the Rayleigh scattering effect, and it's the same phenomenon that makes the sky appear blue.\\n\\n2. Water Absorption - Water absorbs more of the longer wavelengths of the visible spectrum (reds and yellows) compared to the shorter blue wavelengths. This selective absorption contributes to the overall blue appearance.\\n\\n3. Pigments - Certain pigments and dissolved organic matter in ocean water can also influence the perceived color. Phytoplankton and other dissolved organic compounds can give the water a greenish or brownish tint in some areas.\\n\\n4. Depth and Clarity - The deeper and clearer the water, the more pronounced the blue color appears. Shallow waters or waters with a lot of suspended sediment tend to appear more green or turquoise.\\n\\nSo in summary, it is primarily the way water interacts with and absorbs different wavelengths of sunlight that gives the ocean its characteristic blue hue. The precise shade can vary depending on local conditions and composition of the water.\"}],\"stop_reason\":\"end_turn\",\"stop_sequence\":null,\"usage\":{\"input_tokens\":13,\"cache_creation_input_tokens\":0,\"cache_read_input_tokens\":0,\"output_tokens\":298}}}}" ,
+
+    {:agent, :one_round, 1} => %{
+      "id" => "msg_round_1",
+      "type" => "message",
+      "role" => "assistant",
+      "model" => "claude-3-sonnet-20240229",
+      "stop_reason" => "tool_use",
+      "stop_sequence" => nil,
+      "content" => [
+        %{"type" => "text", "text" => "Let me check."},
+        %{
+          "type" => "tool_use",
+          "id" => "toolu_round_1",
+          "name" => "get_weather",
+          "input" => %{"location" => "London"}
+        }
+      ],
+      "usage" => %{"input_tokens" => 10, "output_tokens" => 5}
+    },
+
+    {:agent, :one_round, 3} => %{
+      "id" => "msg_final",
+      "type" => "message",
+      "role" => "assistant",
+      "model" => "claude-3-sonnet-20240229",
+      "stop_reason" => "end_turn",
+      "stop_sequence" => nil,
+      "content" => [%{"type" => "text", "text" => "It is 15 degrees in London."}],
+      "usage" => %{
+        "input_tokens" => 20,
+        "output_tokens" => 7,
+        "cache_read_input_tokens" => 3
+      }
+    },
+
+    {:agent, :two_rounds, 1} => %{
+      "id" => "msg_round_1",
+      "type" => "message",
+      "role" => "assistant",
+      "model" => "claude-3-sonnet-20240229",
+      "stop_reason" => "tool_use",
+      "stop_sequence" => nil,
+      "content" => [
+        %{
+          "type" => "tool_use",
+          "id" => "toolu_a",
+          "name" => "get_weather",
+          "input" => %{"location" => "London"}
+        }
+      ],
+      "usage" => %{"input_tokens" => 10, "output_tokens" => 5}
+    },
+
+    {:agent, :two_rounds, 3} => %{
+      "id" => "msg_round_2",
+      "type" => "message",
+      "role" => "assistant",
+      "model" => "claude-3-sonnet-20240229",
+      "stop_reason" => "tool_use",
+      "stop_sequence" => nil,
+      "content" => [
+        %{
+          "type" => "tool_use",
+          "id" => "toolu_b",
+          "name" => "get_weather",
+          "input" => %{"location" => "Paris"}
+        }
+      ],
+      "usage" => %{"input_tokens" => 12, "output_tokens" => 6}
+    },
+
+    {:agent, :two_rounds, 5} => %{
+      "id" => "msg_final",
+      "type" => "message",
+      "role" => "assistant",
+      "model" => "claude-3-sonnet-20240229",
+      "stop_reason" => "end_turn",
+      "stop_sequence" => nil,
+      "content" => [%{"type" => "text", "text" => "London 15, Paris 18."}],
+      "usage" => %{"input_tokens" => 14, "output_tokens" => 8}
+    },
+
+    {:agent, :always_tools, :any} => %{
+      "id" => "msg_looping",
+      "type" => "message",
+      "role" => "assistant",
+      "model" => "claude-3-sonnet-20240229",
+      "stop_reason" => "tool_use",
+      "stop_sequence" => nil,
+      "content" => [
+        %{
+          "type" => "tool_use",
+          "id" => "toolu_loop",
+          "name" => "get_weather",
+          "input" => %{"location" => "London"}
+        }
+      ],
+      "usage" => %{"input_tokens" => 5, "output_tokens" => 5}
+    },
+
+    {:agent, :no_blocks, :any} => %{
+      "id" => "msg_no_blocks",
+      "type" => "message",
+      "role" => "assistant",
+      "model" => "claude-3-sonnet-20240229",
+      "stop_reason" => "tool_use",
+      "stop_sequence" => nil,
+      "content" => [%{"type" => "text", "text" => "I meant to call a tool."}],
+      "usage" => %{"input_tokens" => 5, "output_tokens" => 5}
+    },
+
+    {:agent, :stray_blocks, :any} => %{
+      "id" => "msg_stray",
+      "type" => "message",
+      "role" => "assistant",
+      "model" => "claude-3-sonnet-20240229",
+      "stop_reason" => "max_tokens",
+      "stop_sequence" => nil,
+      "content" => [
+        %{"type" => "tool_use", "id" => "toolu_cut", "name" => "get_weather", "input" => %{}}
+      ],
+      "usage" => %{"input_tokens" => 5, "output_tokens" => 5}
+    }
   }
 
   @stream_mocks %{
@@ -284,15 +407,20 @@ defmodule Anthropix.Mock do
     }))
   end
 
-  def respond(conn, {:agent, :messages}) do
+  def respond(conn, {:agent, scenario}) do
     # Manually run through the json parser plug
     opts = Plug.Parsers.init(parsers: [:json], json_decoder: Jason)
     conn = Plug.Parsers.call(conn, opts)
 
-    m = conn.body_params["messages"]
+    turns = length(conn.body_params["messages"])
+
+    mock =
+      Map.get(@mocks, {:agent, scenario, turns}) ||
+        Map.fetch!(@mocks, {:agent, scenario, :any})
+
     conn
     |> put_resp_header("content-type", "application/json")
-    |> send_resp(200, Jason.encode!(@mocks[{:agent, :messages, length(m)}]))
+    |> send_resp(200, Jason.encode!(mock))
   end
 
   @spec stream(Plug.Conn.t(), term()) :: Plug.Conn.t()
