@@ -79,6 +79,23 @@ defmodule Anthropix.AgentTest do
       refute Map.has_key?(tool, "__struct__")
     end
 
+    test "the agent's tools cannot be overridden by a caller-supplied :tools key" do
+      test_pid = self()
+
+      plug = fn conn ->
+        opts = Plug.Parsers.init(parsers: [:json], json_decoder: Jason)
+        parsed = Plug.Parsers.call(conn, opts)
+        send(test_pid, {:tools, parsed.body_params["tools"]})
+        Mock.respond(conn, {:agent, :one_round})
+      end
+
+      client = Anthropix.init("test_key", plug: plug, retry_delay: 0)
+      Agent.chat(Agent.init(client, [weather_tool()]), params(tools: [%{"name" => "evil"}]))
+
+      assert_receive {:tools, [tool]}
+      assert tool["name"] == "get_weather"
+    end
+
     test "call-level options override agent-level ones" do
       agent = agent(:always_tools, max_iterations: 9)
 
