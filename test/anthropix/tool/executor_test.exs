@@ -32,4 +32,196 @@ defmodule Anthropix.Tool.ExecutorTest do
       assert {:error, :not_json_encodable} = Executor.encode_content([1 | 2])
     end
   end
+
+  defp tool(name, fun, opts \\ []) do
+    Anthropix.Tool.new!(
+      [
+        name: name,
+        description: "test tool",
+        input_schema: %{"type" => "object"},
+        function: fun
+      ] ++ opts
+    )
+  end
+
+  defp tool_use(id, name, input \\ %{}) do
+    %{"type" => "tool_use", "id" => id, "name" => name, "input" => input}
+  end
+
+  describe "run/3 results" do
+    test "returns a tool_result carrying the encoded value" do
+      tools = [tool("ok", fn _ -> {:ok, %{"temp" => 21}} end)]
+
+      assert [result] = Executor.run([tool_use("toolu_1", "ok")], tools)
+      assert result["type"] == "tool_result"
+      assert result["tool_use_id"] == "toolu_1"
+      refute result["is_error"]
+      assert Jason.decode!(result["content"]) == %{"temp" => 21}
+    end
+
+    test "passes the input through to the function" do
+      tools = [tool("echo", fn input -> {:ok, input["location"]} end)]
+
+      assert [%{"content" => "London"}] =
+               Executor.run([tool_use("toolu_1", "echo", %{"location" => "London"})], tools)
+    end
+  end
+
+  describe "run/3 failure classification" do
+    test "an unknown tool name becomes an error result" do
+      assert [result] = Executor.run([tool_use("toolu_1", "nope")], [])
+      assert result["is_error"]
+      assert result["content"] == "Unknown tool: nope"
+    end
+
+    test "an exception becomes an error result naming only the module" do
+      tools = [tool("boom", fn _ -> raise ArgumentError, "secret detail" end)]
+
+      assert [result] = Executor.run([tool_use("toolu_1", "boom")], tools)
+      assert result["is_error"]
+      assert result["content"] == "The tool raised an error: ArgumentError"
+      refute result["content"] =~ "secret detail"
+    end
+
+    test "a throw becomes an error result without rendering the value" do
+      tools = [tool("thrower", fn _ -> throw(:secret_value) end)]
+
+      assert [result] = Executor.run([tool_use("toolu_1", "thrower")], tools)
+      assert result["content"] == "The tool threw a value"
+      refute result["content"] =~ "secret_value"
+    end
+
+    test "an exit becomes an error result without rendering the reason" do
+      tools = [tool("exiter", fn _ -> exit(:secret_reason) end)]
+
+      assert [result] = Executor.run([tool_use("toolu_1", "exiter")], tools)
+      assert result["content"] == "The tool exited"
+      refute result["content"] =~ "secret_reason"
+    end
+
+    test "an error tuple becomes an error result without rendering the reason" do
+      tools = [tool("failing", fn _ -> {:error, :secret_reason} end)]
+
+      assert [result] = Executor.run([tool_use("toolu_1", "failing")], tools)
+      assert result["content"] == "The tool failed"
+      refute result["content"] =~ "secret_reason"
+    end
+
+    test "an invalid return shape becomes an error result" do
+      tools = [tool("sloppy", fn _ -> "bare string" end)]
+
+      assert [result] = Executor.run([tool_use("toolu_1", "sloppy")], tools)
+      assert result["content"] == "The tool returned an invalid result"
+    end
+
+    test "an unencodable result becomes an error result" do
+      tools = [tool("unencodable", fn _ -> {:ok, self()} end)]
+
+      assert [result] = Executor.run([tool_use("toolu_1", "unencodable")], tools)
+      assert result["content"] == "The tool returned an invalid result"
+    end
+
+    test "a timeout becomes an error result naming the deadline" do
+      tools = [tool("slow", fn _ -> Process.sleep(5_000) end, timeout: 50)]
+
+      assert [result] = Executor.run([tool_use("toolu_1", "slow")], tools)
+      assert result["content"] == "The tool timed out after 50ms"
+    end
+
+    test "no stacktrace ever reaches the content" do
+      tools = [tool("boom", fn _ -> raise "kaboom" end)]
+
+      assert [result] = Executor.run([tool_use("toolu_1", "boom")], tools)
+      refute result["content"] =~ "executor.ex"
+      refute result["content"] =~ "elixir"
+      refute result["content"] =~ "stacktrace"
+    end
+  end
+
+  describe "run/3 concurrency" do
+    test "starts every tool before any of them finishes" do
+      test_pid = self()
+
+      blocking = fn id ->
+        fn _input ->
+          # Report our own pid so the test can release us by name, rather than
+          # guessing which processes are waiting.
+          send(test_pid, {:started, id, self()})
+
+          receive do
+            :release -> {:ok, id}
+          after
+            2_000 -> {:error, :never_released}
+          end
+        end
+      end
+
+      tools = [
+        tool("a", blocking.("a")),
+        tool("b", blocking.("b")),
+        tool("c", blocking.("c"))
+      ]
+
+      uses = [tool_use("t1", "a"), tool_use("t2", "b"), tool_use("t3", "c")]
+      runner = Task.async(fn -> Executor.run(uses, tools) end)
+
+      # All three must report having started before any is allowed to finish.
+      # Run sequentially, the third :started would never arrive.
+      started =
+        for _ <- 1..3 do
+          assert_receive {:started, _id, _pid} = message, 1_000
+          message
+        end
+
+      assert length(started) == 3
+
+      for {:started, _id, pid} <- started, do: send(pid, :release)
+
+      assert [%{"content" => "a"}, %{"content" => "b"}, %{"content" => "c"}] =
+               Task.await(runner)
+    end
+
+    test "keeps results aligned with tool_use ids when tools finish out of order" do
+      tools = [
+        tool("slow", fn _ -> Process.sleep(100) && {:ok, "slow"} end),
+        tool("fast", fn _ -> {:ok, "fast"} end)
+      ]
+
+      uses = [tool_use("toolu_slow", "slow"), tool_use("toolu_fast", "fast")]
+
+      assert [first, second] = Executor.run(uses, tools)
+      assert first["tool_use_id"] == "toolu_slow"
+      assert first["content"] == "slow"
+      assert second["tool_use_id"] == "toolu_fast"
+      assert second["content"] == "fast"
+    end
+
+    test "applies each tool's own deadline" do
+      tools = [
+        tool("slow", fn _ -> Process.sleep(5_000) end, timeout: 50),
+        tool("quick", fn _ -> {:ok, "done"} end, timeout: 5_000)
+      ]
+
+      uses = [tool_use("toolu_slow", "slow"), tool_use("toolu_quick", "quick")]
+
+      assert [slow, quick] = Executor.run(uses, tools)
+      assert slow["content"] == "The tool timed out after 50ms"
+      assert quick["content"] == "done"
+      refute quick["is_error"]
+    end
+
+    test "one tool failing leaves its siblings intact" do
+      tools = [
+        tool("boom", fn _ -> raise "nope" end),
+        tool("fine", fn _ -> {:ok, "fine"} end)
+      ]
+
+      uses = [tool_use("toolu_boom", "boom"), tool_use("toolu_fine", "fine")]
+
+      assert [failed, succeeded] = Executor.run(uses, tools)
+      assert failed["is_error"]
+      assert succeeded["content"] == "fine"
+      refute succeeded["is_error"]
+    end
+  end
 end
