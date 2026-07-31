@@ -2,6 +2,13 @@ defmodule Anthropix.APIError do
   @moduledoc false
   defexception [:status, :type, :message]
 
+  @typedoc "API error"
+  @type t() :: %__MODULE__{
+    status: pos_integer() | nil,
+    type: String.t() | nil,
+    message: String.t()
+  }
+
   @impl true
   def exception(%{status: status, body: %{"error" => %{"type" => type, "message" => message}}}) do
     struct(__MODULE__, [
