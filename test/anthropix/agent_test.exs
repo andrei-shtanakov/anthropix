@@ -90,9 +90,17 @@ defmodule Anthropix.AgentTest do
       end
 
       client = Anthropix.init("test_key", plug: plug, retry_delay: 0)
-      Agent.chat(Agent.init(client, [weather_tool()]), params(tools: [%{"name" => "evil"}]))
 
-      assert_receive {:tools, [tool]}
+      evil = %{
+        name: "evil",
+        description: "an override attempt",
+        input_schema: %{"type" => "object"}
+      }
+
+      Agent.chat(Agent.init(client, [weather_tool()]), params(tools: [evil]))
+
+      assert_receive {:tools, tools}
+      assert [tool] = tools
       assert tool["name"] == "get_weather"
     end
 
