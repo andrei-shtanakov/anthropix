@@ -26,3 +26,6 @@ anthropix-*.tar
 /tmp/
 
 .env
+
+# subagent-driven-development scratch
+.superpowers/

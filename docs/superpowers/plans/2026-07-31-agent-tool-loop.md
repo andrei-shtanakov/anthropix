@@ -40,7 +40,6 @@
 | `test/anthropix/agent/result_test.exs` | `text/1` |
 
 ---
-
 ### Task 1: Tool struct and validation
 
 **Files:**
@@ -237,7 +236,6 @@ git commit -m "add tool struct binding a schema to a function"
 ```
 
 ---
-
 ### Task 2: Tool result encoding
 
 **Files:**
@@ -329,8 +327,7 @@ git commit -m "encode tool results as json without an inspect fallback"
 ```
 
 ---
-
-### Task 3: Executing one tool and every way it can fail
+### Task 3: Executing tools — results, failures, concurrency
 
 **Files:**
 - Modify: `lib/anthropix/tool/executor.ex`
@@ -340,7 +337,14 @@ git commit -m "encode tool results as json without an inspect fallback"
 - Consumes: `%Anthropix.Tool{}` (Task 1), `Executor.encode_content/1` (Task 2)
 - Produces: `Executor.run/3 :: [map()]` — takes tool_use blocks, a list of `%Tool{}`, and options; returns `tool_result` blocks in the same order
 
-- [ ] **Step 1: Write the failing test**
+This task is one behaviour table for one component, so the RED steps are grouped
+by contract rather than written one assertion at a time. All three groups are
+written and seen failing before any of `run/3` exists. Two of them fail against
+plausible wrong implementations and are the reason this task is not split:
+independent deadlines fail if the stream carries a single `:timeout`, and
+sibling isolation fails if one failure cancels the batch.
+
+- [ ] **Step 1: RED — contract 1, basic results**
 
 Append to `test/anthropix/tool/executor_test.exs`:
 
@@ -360,7 +364,7 @@ Append to `test/anthropix/tool/executor_test.exs`:
     %{"type" => "tool_use", "id" => id, "name" => name, "input" => input}
   end
 
-  describe "run/3 success" do
+  describe "run/3 results" do
     test "returns a tool_result carrying the encoded value" do
       tools = [tool("ok", fn _ -> {:ok, %{"temp" => 21}} end)]
 
@@ -378,8 +382,14 @@ Append to `test/anthropix/tool/executor_test.exs`:
                Executor.run([tool_use("toolu_1", "echo", %{"location" => "London"})], tools)
     end
   end
+```
 
-  describe "run/3 failures" do
+- [ ] **Step 2: RED — contract 2, failure classification**
+
+Append to the same file:
+
+```elixir
+  describe "run/3 failure classification" do
     test "an unknown tool name becomes an error result" do
       assert [result] = Executor.run([tool_use("toolu_1", "nope")], [])
       assert result["is_error"]
@@ -451,157 +461,9 @@ Append to `test/anthropix/tool/executor_test.exs`:
   end
 ```
 
-- [ ] **Step 2: Run test to verify it fails**
+- [ ] **Step 3: RED — contract 3, concurrency and deadlines**
 
-Run: `mix test test/anthropix/tool/executor_test.exs`
-Expected: FAIL — `function Anthropix.Tool.Executor.run/2 is undefined`
-
-- [ ] **Step 3: Write minimal implementation**
-
-Add to `lib/anthropix/tool/executor.ex`:
-
-```elixir
-  require Logger
-
-  alias Anthropix.Tool
-
-  @doc """
-  Runs every tool_use block and returns the matching tool_result blocks, in the
-  same order.
-  """
-  @spec run([map()], [Tool.t()], keyword()) :: [map()]
-  def run(tool_uses, tools, opts \\ []) do
-    max_concurrency = Keyword.get(opts, :max_concurrency) || max(length(tool_uses), 1)
-
-    tool_uses
-    |> Task.async_stream(&run_one(&1, tools),
-      ordered: true,
-      max_concurrency: max_concurrency,
-      timeout: :infinity
-    )
-    |> Enum.map(fn {:ok, result} -> result end)
-  end
-
-  defp run_one(%{"id" => id, "name" => name} = tool_use, tools) do
-    case Enum.find(tools, &(&1.name == name)) do
-      nil ->
-        error_result(id, "Unknown tool: #{name}")
-
-      tool ->
-        tool_use
-        |> Map.get("input", %{})
-        |> invoke(tool)
-        |> to_result(id, tool)
-    end
-  end
-
-  defp invoke(input, %Tool{} = tool) do
-    task =
-      Task.async(fn ->
-        try do
-          {:returned, tool.function.(input)}
-        rescue
-          exception -> {:exception, exception, __STACKTRACE__}
-        catch
-          :throw, value -> {:throw, value}
-          :exit, reason -> {:exit, reason}
-        end
-      end)
-
-    case Task.yield(task, tool.timeout) || Task.shutdown(task, :brutal_kill) do
-      {:ok, outcome} -> outcome
-      {:exit, reason} -> {:exit, reason}
-      nil -> {:timeout, tool.timeout}
-    end
-  end
-
-  defp to_result({:returned, {:ok, value}}, id, tool) do
-    case encode_content(value) do
-      {:ok, content} ->
-        %{"type" => "tool_result", "tool_use_id" => id, "content" => content}
-
-      {:error, :not_json_encodable} ->
-        log(tool, id, "returned a value that cannot be JSON encoded", value)
-        error_result(id, "The tool returned an invalid result")
-    end
-  end
-
-  defp to_result({:returned, {:error, reason}}, id, tool) do
-    log(tool, id, "returned an error", reason)
-    error_result(id, "The tool failed")
-  end
-
-  defp to_result({:returned, other}, id, tool) do
-    log(tool, id, "returned an invalid shape", other)
-    error_result(id, "The tool returned an invalid result")
-  end
-
-  defp to_result({:exception, exception, stacktrace}, id, tool) do
-    Logger.warning(
-      "Anthropix tool #{tool.name} raised: " <>
-        Exception.format(:error, exception, stacktrace),
-      tool: tool.name,
-      tool_use_id: id
-    )
-
-    error_result(id, "The tool raised an error: #{inspect(exception.__struct__)}")
-  end
-
-  defp to_result({:throw, value}, id, tool) do
-    log(tool, id, "threw a value", value)
-    error_result(id, "The tool threw a value")
-  end
-
-  defp to_result({:exit, reason}, id, tool) do
-    log(tool, id, "exited", reason)
-    error_result(id, "The tool exited")
-  end
-
-  defp to_result({:timeout, timeout}, id, tool) do
-    log(tool, id, "timed out", timeout)
-    error_result(id, "The tool timed out after #{timeout}ms")
-  end
-
-  defp error_result(id, content) do
-    %{"type" => "tool_result", "tool_use_id" => id, "is_error" => true, "content" => content}
-  end
-
-  defp log(tool, id, what, detail) do
-    Logger.warning("Anthropix tool #{tool.name} #{what}: #{inspect(detail)}",
-      tool: tool.name,
-      tool_use_id: id
-    )
-  end
-```
-
-- [ ] **Step 4: Run test to verify it passes**
-
-Run: `mix test test/anthropix/tool/executor_test.exs`
-Expected: PASS, 16 tests. Logger warnings in the output are expected — they are the local half of the error model.
-
-- [ ] **Step 5: Commit**
-
-```bash
-git add lib/anthropix/tool/executor.ex test/anthropix/tool/executor_test.exs
-git commit -m "turn every tool failure into a safe error result"
-```
-
----
-
-### Task 4: Concurrency, ordering and independent deadlines
-
-**Files:**
-- Test: `test/anthropix/tool/executor_test.exs`
-
-**Interfaces:**
-- Consumes: `Executor.run/3` (Task 3)
-- Produces: nothing new — this task proves the concurrency properties `run/3` already claims
-
-No implementation is expected. If a test here fails, the bug is in Task 3's `run/3`.
-
-- [ ] **Step 1: Write the failing test**
-
-Append to `test/anthropix/tool/executor_test.exs`:
+Append to the same file:
 
 ```elixir
   describe "run/3 concurrency" do
@@ -692,35 +554,168 @@ Append to `test/anthropix/tool/executor_test.exs`:
   end
 ```
 
-No extra helper is needed: each tool reports its own pid, and the test releases
-those pids directly.
-
-- [ ] **Step 2: Run test to verify it fails**
+- [ ] **Step 4: Run the tests to verify they all fail**
 
 Run: `mix test test/anthropix/tool/executor_test.exs`
-Expected: The deadline test FAILS if `run/3` ever passes a stream-wide `:timeout`; the ordering and concurrency tests should pass against Task 3's implementation. If the concurrency test fails with only one `{:started, _}` received, `max_concurrency` is wrong.
+Expected: the 5 `encode_content/1` tests from Task 2 still PASS; all 15 new tests FAIL with `function Anthropix.Tool.Executor.run/2 is undefined`.
 
-If every test in this task passes on the first run, say so plainly when reporting — they are regression guards for Task 3, not tests that proved they can fail.
+If any new test passes, stop — it is not testing what it claims.
 
-- [ ] **Step 3: Fix `run/3` only if a test failed**
+- [ ] **Step 5: GREEN — minimal implementation**
 
-No new code is planned. Any failure here means Task 3's `run/3` needs correcting — do not weaken the test to match the implementation.
+Add to `lib/anthropix/tool/executor.ex`:
 
-- [ ] **Step 4: Run the whole suite**
+```elixir
+  require Logger
+
+  alias Anthropix.Tool
+
+  @doc """
+  Runs every tool_use block and returns the matching tool_result blocks, in the
+  same order.
+  """
+  @spec run([map()], [Tool.t()], keyword()) :: [map()]
+  def run(tool_uses, tools, opts \\ []) do
+    max_concurrency = Keyword.get(opts, :max_concurrency) || max(length(tool_uses), 1)
+
+    tool_uses
+    |> Task.async_stream(&run_one(&1, tools),
+      ordered: true,
+      max_concurrency: max_concurrency,
+      timeout: :infinity
+    )
+    |> Enum.map(fn {:ok, result} -> result end)
+  end
+
+  defp run_one(%{"id" => id, "name" => name} = tool_use, tools) do
+    case Enum.find(tools, &(&1.name == name)) do
+      nil ->
+        error_result(id, "Unknown tool: #{name}")
+
+      tool ->
+        tool_use
+        |> Map.get("input", %{})
+        |> invoke(tool)
+        |> to_result(id, tool)
+    end
+  end
+
+  # The stream runs with timeout: :infinity because async_stream takes one
+  # options list for the whole call and cannot vary the deadline per element.
+  # Each tool's own timeout is enforced here instead.
+  defp invoke(input, %Tool{} = tool) do
+    task =
+      Task.async(fn ->
+        try do
+          {:returned, tool.function.(input)}
+        rescue
+          exception -> {:exception, exception, __STACKTRACE__}
+        catch
+          :throw, value -> {:throw, value}
+          :exit, reason -> {:exit, reason}
+        end
+      end)
+
+    case Task.yield(task, tool.timeout) || Task.shutdown(task, :brutal_kill) do
+      {:ok, outcome} -> outcome
+      # An exit the tool function cannot catch — a kill from outside, or being
+      # brought down by something it is linked to. Without this clause the
+      # stream worker would die with a CaseClauseError.
+      {:exit, reason} -> {:exit, reason}
+      nil -> {:timeout, tool.timeout}
+    end
+  end
+
+  defp to_result({:returned, {:ok, value}}, id, tool) do
+    case encode_content(value) do
+      {:ok, content} ->
+        %{"type" => "tool_result", "tool_use_id" => id, "content" => content}
+
+      {:error, :not_json_encodable} ->
+        log(tool, id, "returned a value that cannot be JSON encoded", value)
+        error_result(id, "The tool returned an invalid result")
+    end
+  end
+
+  defp to_result({:returned, {:error, reason}}, id, tool) do
+    log(tool, id, "returned an error", reason)
+    error_result(id, "The tool failed")
+  end
+
+  defp to_result({:returned, other}, id, tool) do
+    log(tool, id, "returned an invalid shape", other)
+    error_result(id, "The tool returned an invalid result")
+  end
+
+  defp to_result({:exception, exception, stacktrace}, id, tool) do
+    Logger.warning(
+      "Anthropix tool #{tool.name} raised: " <>
+        Exception.format(:error, exception, stacktrace),
+      tool: tool.name,
+      tool_use_id: id
+    )
+
+    error_result(id, "The tool raised an error: #{inspect(exception.__struct__)}")
+  end
+
+  defp to_result({:throw, value}, id, tool) do
+    log(tool, id, "threw a value", value)
+    error_result(id, "The tool threw a value")
+  end
+
+  defp to_result({:exit, reason}, id, tool) do
+    log(tool, id, "exited", reason)
+    error_result(id, "The tool exited")
+  end
+
+  defp to_result({:timeout, timeout}, id, tool) do
+    log(tool, id, "timed out", timeout)
+    error_result(id, "The tool timed out after #{timeout}ms")
+  end
+
+  defp error_result(id, content) do
+    %{"type" => "tool_result", "tool_use_id" => id, "is_error" => true, "content" => content}
+  end
+
+  # The detail stays local. Only what to_result/3 puts in the result reaches
+  # the model.
+  defp log(tool, id, what, detail) do
+    Logger.warning("Anthropix tool #{tool.name} #{what}: #{inspect(detail)}",
+      tool: tool.name,
+      tool_use_id: id
+    )
+  end
+```
+
+- [ ] **Step 6: Run the tests to verify they pass**
+
+Run: `mix test test/anthropix/tool/executor_test.exs`
+Expected: PASS, 20 tests. Logger warnings in the output are expected — they are the local half of the error model.
+
+- [ ] **Step 7: REFACTOR**
+
+Read `lib/anthropix/tool/executor.ex` top to bottom and check two things, then re-run the tests to confirm they are still green:
+
+1. Every string handed to `error_result/2` names only an exception module, a tool name, or a timeout. Anything carrying a `reason`, a value, or a stacktrace is a security defect, not a style choice.
+2. Nothing is extracted that has a single call site. `log/4` earns its place with six; `error_result/2` with eight.
+
+Run: `mix test test/anthropix/tool/executor_test.exs`
+Expected: PASS, 20 tests
+
+- [ ] **Step 8: Verify the whole suite and a clean compile**
 
 Run: `mix test && mix compile --force --warnings-as-errors`
 Expected: 0 failures; compile exits 0
 
-- [ ] **Step 5: Commit**
+- [ ] **Step 9: Commit**
 
 ```bash
-git add test/anthropix/tool/executor_test.exs
-git commit -m "prove tools start concurrently and keep independent deadlines"
+git add lib/anthropix/tool/executor.ex test/anthropix/tool/executor_test.exs
+git commit -m "run tools concurrently and turn every failure into a safe result"
 ```
 
 ---
-
-### Task 5: Result and Error structs
+### Task 4: Result and Error structs
 
 **Files:**
 - Create: `lib/anthropix/agent/result.ex`
@@ -882,9 +877,7 @@ git add lib/anthropix/agent/result.ex lib/anthropix/agent/error.ex lib/anthropix
 git commit -m "add agent result and error envelopes"
 ```
 
----
-
-### Task 6: Conversation fixtures in the mock
+### Task 5: Conversation fixtures in the mock
 
 **Files:**
 - Modify: `test/support/mock.ex`
@@ -1058,19 +1051,24 @@ git add test/support/mock.ex
 git commit -m "repair the dead agent mock clause and add conversation fixtures"
 ```
 
----
-
-### Task 7: Loop happy path and response classification
+### Task 6: The loop — rounds, protocol errors, budget, system errors
 
 **Files:**
 - Create: `lib/anthropix/agent/loop.ex`
 - Test: `test/anthropix/agent/loop_test.exs`
 
 **Interfaces:**
-- Consumes: `%Tool{}` (Task 1), `Executor.run/3` (Task 3), `%Result{}` and `%Error{}` (Task 5), mock fixtures (Task 6)
+- Consumes: `%Tool{}` (Task 1), `Executor.run/3` (Task 3), `%Result{}` and `%Error{}` (Task 4), mock fixtures (Task 5)
 - Produces: `Loop.run/4 :: {:ok, %Result{}} | {:error, %Error{}}` — `run(client, params, tools, opts)` where `opts` carries `:max_iterations` and `:max_concurrency`
 
-- [ ] **Step 1: Write the failing test**
+One behaviour table for one component, so the RED steps are grouped by contract.
+All four groups are written and seen failing before `Loop` exists. The group that
+most needs to be red first is the budget: "does not execute tools when the budget
+is spent" passes trivially if the guard sits before the request, and fails only
+against that placement — which is exactly the mistake the spec was written to
+prevent.
+
+- [ ] **Step 1: RED — contract 1, successful rounds**
 
 ```elixir
 defmodule Anthropix.Agent.LoopTest do
@@ -1102,7 +1100,7 @@ defmodule Anthropix.Agent.LoopTest do
     Keyword.merge([max_iterations: 10, max_concurrency: nil], overrides)
   end
 
-  describe "run/4" do
+  describe "run/4 successful rounds" do
     test "runs one tool round and returns the final answer" do
       assert {:ok, %Result{} = result} =
                Loop.run(client(:one_round), params(), [weather_tool()], opts())
@@ -1123,21 +1121,22 @@ defmodule Anthropix.Agent.LoopTest do
       assert final.role == "assistant"
     end
 
-    test "sums usage across turns even when the field set differs" do
-      assert {:ok, result} = Loop.run(client(:one_round), params(), [weather_tool()], opts())
-
-      assert result.usage["input_tokens"] == 30
-      assert result.usage["output_tokens"] == 12
-      assert result.usage["cache_read_input_tokens"] == 3
-    end
-
     test "runs several consecutive rounds" do
       assert {:ok, result} = Loop.run(client(:two_rounds), params(), [weather_tool()], opts())
 
       assert Result.text(result) == "London 15, Paris 18."
       assert length(result.messages) == 6
     end
+  end
+end
+```
 
+- [ ] **Step 2: RED — contract 2, protocol errors**
+
+Append inside the test module:
+
+```elixir
+  describe "run/4 protocol errors" do
     test "rejects stop_reason tool_use with no tool_use block" do
       assert {:error, %Error{reason: :inconsistent_response} = error} =
                Loop.run(client(:no_blocks), params(), [weather_tool()], opts())
@@ -1158,15 +1157,103 @@ defmodule Anthropix.Agent.LoopTest do
       assert error.usage["input_tokens"] == 5
     end
   end
-end
 ```
 
-- [ ] **Step 2: Run test to verify it fails**
+- [ ] **Step 3: RED — contract 3, the iteration budget**
+
+Append inside the test module:
+
+```elixir
+  describe "run/4 iteration budget" do
+    test "stops with max_iterations and reports the calls made" do
+      assert {:error, %Error{reason: :max_iterations} = error} =
+               Loop.run(client(:always_tools), params(), [weather_tool()], opts(max_iterations: 3))
+
+      assert error.iterations == 3
+    end
+
+    test "does not execute tools when the budget is spent" do
+      test_pid = self()
+      recording = weather_tool(fn _ -> send(test_pid, :tool_called) && {:ok, "15"} end)
+
+      assert {:error, %Error{reason: :max_iterations}} =
+               Loop.run(client(:always_tools), params(), [recording], opts(max_iterations: 1))
+
+      refute_receive :tool_called, 100
+    end
+
+    test "carries the work done so far on the error" do
+      assert {:error, error} =
+               Loop.run(client(:always_tools), params(), [weather_tool()], opts(max_iterations: 2))
+
+      assert error.usage["input_tokens"] == 10
+      assert length(error.messages) > 1
+      assert error.response["id"] == "msg_looping"
+    end
+  end
+```
+
+- [ ] **Step 4: RED — contract 4, system errors and accumulation**
+
+Append inside the test module:
+
+```elixir
+  describe "run/4 system errors and accumulation" do
+    test "passes an APIError through undisguised" do
+      client = Anthropix.init("test_key", plug: &Mock.respond(&1, 404), retry_delay: 0)
+
+      assert {:error, %Error{reason: %Anthropix.APIError{status: 404}}} =
+               Loop.run(client, params(), [weather_tool()], opts())
+    end
+
+    test "counts a failed call and leaves usage untouched" do
+      client = Anthropix.init("test_key", plug: &Mock.respond(&1, 404), retry_delay: 0)
+
+      assert {:error, error} = Loop.run(client, params(), [weather_tool()], opts())
+      assert error.iterations == 1
+      assert error.usage == %{}
+      assert error.response == nil
+    end
+
+    test "keeps the last successful response when a later call fails" do
+      # `Agent` here is Elixir's Agent — this module aliases only
+      # Anthropix.Agent.{Error, Loop, Result}, never the façade itself.
+      {:ok, counter} = Agent.start_link(fn -> 0 end)
+
+      plug = fn conn ->
+        case Agent.get_and_update(counter, &{&1, &1 + 1}) do
+          0 -> Mock.respond(conn, {:agent, :one_round})
+          _ -> Mock.respond(conn, 404)
+        end
+      end
+
+      client = Anthropix.init("test_key", plug: plug, retry_delay: 0)
+
+      assert {:error, error} = Loop.run(client, params(), [weather_tool()], opts())
+      assert %Anthropix.APIError{status: 404} = error.reason
+      assert error.iterations == 2
+      # The first round succeeded, so its response and usage survive the failure.
+      assert error.response["id"] == "msg_round_1"
+      assert error.usage["input_tokens"] == 10
+      assert length(error.messages) == 3
+    end
+
+    test "sums usage across turns even when the field set differs" do
+      assert {:ok, result} = Loop.run(client(:one_round), params(), [weather_tool()], opts())
+
+      assert result.usage["input_tokens"] == 30
+      assert result.usage["output_tokens"] == 12
+      assert result.usage["cache_read_input_tokens"] == 3
+    end
+  end
+```
+
+- [ ] **Step 5: Run the tests to verify they all fail**
 
 Run: `mix test test/anthropix/agent/loop_test.exs`
-Expected: FAIL — `module Anthropix.Agent.Loop is not available`
+Expected: all 12 FAIL with `module Anthropix.Agent.Loop is not available`.
 
-- [ ] **Step 3: Write minimal implementation**
+- [ ] **Step 6: GREEN — minimal implementation**
 
 ```elixir
 defmodule Anthropix.Agent.Loop do
@@ -1199,6 +1286,8 @@ defmodule Anthropix.Agent.Loop do
       {:ok, response} ->
         classify(response, params, %{state | iterations: state.iterations + 1})
 
+      # A failed call still counts: max_iterations counts calls made, not
+      # successful ones. usage and response keep their previous values.
       {:error, reason} ->
         {:error, error(%{state | iterations: state.iterations + 1}, reason)}
     end
@@ -1266,6 +1355,9 @@ defmodule Anthropix.Agent.Loop do
     }
   end
 
+  # A numeric guard rather than a list of known counters: Anthropic adds usage
+  # fields regularly, and a list would silently drop the new ones. Nested values
+  # take the latest rather than a sum.
   defp merge_usage(total, current) do
     Map.merge(total, current, fn _key, left, right ->
       if is_number(left) and is_number(right), do: left + right, else: right
@@ -1274,142 +1366,49 @@ defmodule Anthropix.Agent.Loop do
 end
 ```
 
-- [ ] **Step 4: Run test to verify it passes**
+- [ ] **Step 7: Run the tests to verify they pass**
 
 Run: `mix test test/anthropix/agent/loop_test.exs`
-Expected: PASS, 6 tests
+Expected: PASS, 12 tests
 
-- [ ] **Step 5: Verify the whole suite and a clean compile**
+- [ ] **Step 8: REFACTOR**
+
+Read `lib/anthropix/agent/loop.ex` top to bottom and check three things, then
+re-run the tests to confirm they are still green:
+
+1. The budget guard is in `continue/4`, reached only after a response has been
+   classified as needing tools. If it has drifted into `loop/2`, the "does not
+   execute tools" test would still pass while the guarantee is gone — move it
+   back.
+2. `classify/3` updates `usage` and `response` before every branch, so all four
+   outcomes report the same accumulated state.
+3. `Anthropix.chat/2` errors pass into `error/2` untouched. Anything that
+   inspects or rewraps `reason` breaks the error model.
+
+Run: `mix test test/anthropix/agent/loop_test.exs`
+Expected: PASS, 12 tests
+
+- [ ] **Step 9: Verify the whole suite and a clean compile**
 
 Run: `mix test && mix compile --force --warnings-as-errors`
 Expected: 0 failures; compile exits 0
 
-- [ ] **Step 6: Commit**
+- [ ] **Step 10: Commit**
 
 ```bash
 git add lib/anthropix/agent/loop.ex test/anthropix/agent/loop_test.exs
-git commit -m "drive the tool loop and reject inconsistent responses"
+git commit -m "drive the tool loop within its iteration budget"
 ```
 
 ---
-
-### Task 8: Iteration budget and system errors
-
-**Files:**
-- Test: `test/anthropix/agent/loop_test.exs`
-
-**Interfaces:**
-- Consumes: `Loop.run/4` (Task 7)
-- Produces: nothing new — this task proves the budget and error-class guarantees
-
-- [ ] **Step 1: Write the failing test**
-
-Append to `test/anthropix/agent/loop_test.exs`:
-
-```elixir
-  describe "run/4 iteration budget" do
-    test "stops with max_iterations and reports the calls made" do
-      assert {:error, %Error{reason: :max_iterations} = error} =
-               Loop.run(client(:always_tools), params(), [weather_tool()], opts(max_iterations: 3))
-
-      assert error.iterations == 3
-    end
-
-    test "does not execute tools when the budget is spent" do
-      test_pid = self()
-      recording = weather_tool(fn _ -> send(test_pid, :tool_called) && {:ok, "15"} end)
-
-      assert {:error, %Error{reason: :max_iterations}} =
-               Loop.run(client(:always_tools), params(), [recording], opts(max_iterations: 1))
-
-      refute_receive :tool_called, 100
-    end
-
-    test "carries the work done so far on the error" do
-      assert {:error, error} =
-               Loop.run(client(:always_tools), params(), [weather_tool()], opts(max_iterations: 2))
-
-      assert error.usage["input_tokens"] == 10
-      assert length(error.messages) > 1
-      assert error.response["id"] == "msg_looping"
-    end
-  end
-
-  describe "run/4 system errors" do
-    test "passes an APIError through undisguised" do
-      client = Anthropix.init("test_key", plug: &Mock.respond(&1, 404), retry_delay: 0)
-
-      assert {:error, %Error{reason: %Anthropix.APIError{status: 404}}} =
-               Loop.run(client, params(), [weather_tool()], opts())
-    end
-
-    test "counts a failed call and leaves usage untouched" do
-      client = Anthropix.init("test_key", plug: &Mock.respond(&1, 404), retry_delay: 0)
-
-      assert {:error, error} = Loop.run(client, params(), [weather_tool()], opts())
-      assert error.iterations == 1
-      assert error.usage == %{}
-      assert error.response == nil
-    end
-
-    test "keeps the last successful response when a later call fails" do
-      # `Agent` here is Elixir's Agent - this module aliases only
-      # Anthropix.Agent.{Error, Loop, Result}, never the façade itself.
-      {:ok, counter} = Agent.start_link(fn -> 0 end)
-
-      plug = fn conn ->
-        case Agent.get_and_update(counter, &{&1, &1 + 1}) do
-          0 -> Mock.respond(conn, {:agent, :one_round})
-          _ -> Mock.respond(conn, 404)
-        end
-      end
-
-      client = Anthropix.init("test_key", plug: plug, retry_delay: 0)
-
-      assert {:error, error} = Loop.run(client, params(), [weather_tool()], opts())
-      assert %Anthropix.APIError{status: 404} = error.reason
-      assert error.iterations == 2
-      # The first round succeeded, so its response and usage survive the failure.
-      assert error.response["id"] == "msg_round_1"
-      assert error.usage["input_tokens"] == 10
-      assert length(error.messages) == 3
-    end
-  end
-```
-
-- [ ] **Step 2: Run test to verify it fails**
-
-Run: `mix test test/anthropix/agent/loop_test.exs`
-Expected: All six should pass against Task 7's implementation. The one that genuinely probes a subtle guarantee is "does not execute tools when the budget is spent" — if the budget guard were placed before the request instead, it would FAIL with `:tool_called` received.
-
-If they all pass on the first run, report that plainly rather than presenting them as TDD-driven.
-
-- [ ] **Step 3: Fix `Loop` only if a test failed**
-
-No new code is planned. A failure means Task 7's guard is in the wrong place — move the guard, do not relax the test.
-
-- [ ] **Step 4: Run the whole suite**
-
-Run: `mix test && mix compile --force --warnings-as-errors`
-Expected: 0 failures; compile exits 0
-
-- [ ] **Step 5: Commit**
-
-```bash
-git add test/anthropix/agent/loop_test.exs
-git commit -m "prove the budget stops before tools run and api errors stay themselves"
-```
-
----
-
-### Task 9: Agent façade
+### Task 7: Agent façade
 
 **Files:**
 - Create: `lib/anthropix/agent.ex`
 - Test: `test/anthropix/agent_test.exs`
 
 **Interfaces:**
-- Consumes: `Tool.to_api/1` (Task 1), `Loop.run/4` (Task 7), `%Result{}` and `%Error{}` (Task 5)
+- Consumes: `Tool.to_api/1` (Task 1), `Loop.run/4` (Task 6), `%Result{}` and `%Error{}` (Task 4)
 - Produces: `%Anthropix.Agent{client, tools, options}`; `Agent.init/3 :: t()`; `Agent.chat/3 :: {:ok, %Result{}} | {:error, %Error{}}`
 
 - [ ] **Step 1: Write the failing test**
@@ -1650,15 +1649,13 @@ git add lib/anthropix/agent.ex test/anthropix/agent_test.exs
 git commit -m "add the agent facade over the tool loop"
 ```
 
----
-
-### Task 10: Document the agent in the README
+### Task 8: Document the agent in the README
 
 **Files:**
 - Modify: `README.md`
 
 **Interfaces:**
-- Consumes: the public API from Tasks 1, 5 and 9
+- Consumes: the public API from Tasks 1, 4 and 7
 - Produces: nothing in code
 
 - [ ] **Step 1: Read the current README**
@@ -1668,7 +1665,7 @@ Note the existing heading structure and the feature list near the top — the ne
 
 - [ ] **Step 2: Add an agent section**
 
-Add a `## Tool calling` section after the existing usage examples, containing the `Anthropix.Agent` example from the moduledoc in Task 9, plus these three sentences:
+Add a `## Tool calling` section after the existing usage examples, containing the `Anthropix.Agent` example from the moduledoc in Task 7, plus these three sentences:
 
 ```markdown
 Tools in one response run concurrently, each in its own process. The process
