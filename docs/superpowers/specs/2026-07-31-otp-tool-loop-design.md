@@ -209,33 +209,92 @@ while `timeout` lives on each `%Tool{}`. The per-tool deadline is enforced one
 level down instead:
 
 ```elixir
-task =
-  Task.async(fn ->
-    try do
-      {:returned, tool.function.(input)}
-    rescue
-      exception -> {:exception, exception, __STACKTRACE__}
-    catch
-      :throw, value -> {:throw, value}
-      :exit, reason -> {:exit, reason}
-    end
+call_ref = make_ref()
+parent = self()
+
+{pid, monitor_ref} =
+  spawn_monitor(fn ->
+    outcome =
+      try do
+        {:returned, tool.function.(input)}
+      rescue
+        exception -> {:exception, exception, __STACKTRACE__}
+      catch
+        :throw, value -> {:throw, value}
+        :exit, reason -> {:exit, reason}
+      end
+
+    send(parent, {call_ref, outcome})
   end)
 
-case Task.yield(task, tool.timeout) || Task.shutdown(task, :brutal_kill) do
-  {:ok, outcome} -> outcome
-  {:exit, reason} -> {:exit, reason}
-  nil -> {:timeout, tool.timeout}
+receive do
+  {^call_ref, outcome} ->
+    Process.demonitor(monitor_ref, [:flush])
+    outcome
+
+  {:DOWN, ^monitor_ref, :process, ^pid, reason} ->
+    {:exit, reason}
+after
+  tool.timeout ->
+    Process.exit(pid, :kill)
+
+    receive do
+      {:DOWN, ^monitor_ref, :process, ^pid, _reason} -> :ok
+    end
+
+    receive do
+      {^call_ref, _outcome} -> :ok
+    after
+      0 -> :ok
+    end
+
+    {:timeout, tool.timeout}
 end
 ```
 
-The inner function catches the failure modes a tool can raise on its own, so in
-the ordinary case the task does not crash and `Task.async/1`'s link never fires
-— failures come back as ordinary values. It is not a guarantee against every
-exit: a kill signal delivered from outside, `Process.exit(pid, :kill)`, or the
-task being brought down by something it is itself linked to are not catchable
-inside the function. Those surface as `{:exit, reason}` from `Task.yield/2`,
-which is why that branch exists — without it the stream worker would die with a
-`CaseClauseError` instead of reporting a tool failure.
+This uses `spawn_monitor`, not `Task.async`, and that is load-bearing rather
+than stylistic. An earlier version of this design used `Task.async` +
+`Task.yield`/`Task.shutdown`, reasoning that the inner `try`/`rescue`/`catch`
+made the task safe because failures "come back as ordinary values." That claim
+is only true for a `raise`/`throw`/`exit` the tool function causes itself
+inside its own call stack. It does not hold once the tool's *process* can die
+from something that try/rescue/catch cannot intercept: an internal
+`spawn_link`, `Task.async`, `GenServer.start_link`, or any other linking
+client (Ecto, Finch, a supervised helper) whose child crashes. `Task.async`
+links the tool-running process to its caller, so that crash propagates as an
+exit signal — through the task, through the stream worker, and into whoever
+called `run/3` — killing it outright unless it happens to be trapping exits,
+in which case `run/3` raises `FunctionClauseError` instead. Either way, every
+result in that batch is lost, including any healthy siblings', which violates
+the core promise that one tool failing must not cancel the others.
+
+`spawn_monitor` carries none of that risk: a monitor only ever delivers a
+`:DOWN` message, never a signal that can kill the caller. The worker sends its
+own outcome back tagged with a private reference; the caller's `receive` waits
+for either that reply or the `:DOWN` for the same monitor, whichever comes
+first. `Task.yield/2`'s own `{:exit, reason}` case is not resurrected by this
+change and was never the fix for the propagating case — under a link signal
+the worker is killed before `Task.yield/2` ever returns, so that clause never
+ran for it. It remains relevant here as the monitor's `:DOWN` clause, now for
+the same underlying reason: a kill delivered from outside, or the tool's own
+process being brought down by a link *it* set up, is not catchable in its call
+stack no matter which primitive starts it.
+
+On timeout, the worker is killed and its `:DOWN` is awaited before returning,
+so the call does not return early while a stale process is still around. A
+reply may have raced the kill signal and already be sitting in the mailbox;
+it is drained with a non-blocking `receive` so nothing is left behind for a
+later `receive` in the same process to match by accident.
+
+Because the coordinator (`run_one/2`, executing inside the stream worker) can
+no longer crash from a tool's own process misbehaving, the stream worker
+itself completes normally in every case above. `Task.async_stream/3`'s own
+per-element output is still handled defensively regardless: it is zipped
+against the original `tool_uses` so a worker crash from an unrelated defect —
+not a tool failure, which never reaches this point — still resolves to an
+`is_error` result with the correct `tool_use_id`, rather than a raw
+`{:exit, reason}` reaching `Enum.map/2` and raising `FunctionClauseError`
+there instead.
 
 A `Task.Supervisor`-based coordinator was rejected: anthropix has no
 supervision tree today (`application/0` declares only `extra_applications`), and

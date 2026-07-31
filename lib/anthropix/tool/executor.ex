@@ -39,7 +39,24 @@ defmodule Anthropix.Tool.Executor do
       max_concurrency: max_concurrency,
       timeout: :infinity
     )
-    |> Enum.map(fn {:ok, result} -> result end)
+    |> Enum.zip(tool_uses)
+    |> Enum.map(fn
+      {{:ok, result}, _tool_use} ->
+        result
+
+      # A defect in run_one/2 itself (not a tool failure — those are already
+      # caught by invoke/2 and never crash the stream worker) would otherwise
+      # surface here as a raw {:exit, reason} and blow up this map with a
+      # FunctionClauseError, taking the whole batch down with it. tool_uses is
+      # zipped in, rather than read off the crashed worker, because a crashed
+      # worker never produced a result to read an id from.
+      {{:exit, reason}, %{"id" => id}} ->
+        Logger.warning("Anthropix tool coordinator crashed: #{inspect(reason)}",
+          tool_use_id: id
+        )
+
+        error_result(id, "The tool failed")
+    end)
   end
 
   defp run_one(%{"id" => id, "name" => name} = tool_use, tools) do
@@ -58,26 +75,63 @@ defmodule Anthropix.Tool.Executor do
   # The stream runs with timeout: :infinity because async_stream takes one
   # options list for the whole call and cannot vary the deadline per element.
   # Each tool's own timeout is enforced here instead.
+  #
+  # This uses spawn_monitor rather than Task.async, deliberately. Task.async
+  # links the tool-running process to this one, so a tool whose *process*
+  # dies from something try/rescue/catch cannot intercept — an internal
+  # spawn_link, Task.async, GenServer.start_link, or any other linking
+  # client whose child crashes — takes this process down with it via that
+  # link, and from there up through the stream worker to whoever called
+  # run/3. A monitor carries none of that risk: it only ever delivers a
+  # message, never a signal that can kill us.
   defp invoke(input, %Tool{} = tool) do
-    task =
-      Task.async(fn ->
-        try do
-          {:returned, tool.function.(input)}
-        rescue
-          exception -> {:exception, exception, __STACKTRACE__}
-        catch
-          :throw, value -> {:throw, value}
-          :exit, reason -> {:exit, reason}
-        end
+    call_ref = make_ref()
+    parent = self()
+
+    {pid, monitor_ref} =
+      spawn_monitor(fn ->
+        outcome =
+          try do
+            {:returned, tool.function.(input)}
+          rescue
+            exception -> {:exception, exception, __STACKTRACE__}
+          catch
+            :throw, value -> {:throw, value}
+            :exit, reason -> {:exit, reason}
+          end
+
+        send(parent, {call_ref, outcome})
       end)
 
-    case Task.yield(task, tool.timeout) || Task.shutdown(task, :brutal_kill) do
-      {:ok, outcome} -> outcome
-      # An exit the tool function cannot catch — a kill from outside, or being
-      # brought down by something it is linked to. Without this clause the
-      # stream worker would die with a CaseClauseError.
-      {:exit, reason} -> {:exit, reason}
-      nil -> {:timeout, tool.timeout}
+    receive do
+      {^call_ref, outcome} ->
+        Process.demonitor(monitor_ref, [:flush])
+        outcome
+
+      # An exit the tool function cannot catch at all — the process running
+      # it was killed by a linked child's crash, or from outside, before it
+      # could reply. Nothing about the reason is safe to expose; only the
+      # fact that it happened is.
+      {:DOWN, ^monitor_ref, :process, ^pid, reason} ->
+        {:exit, reason}
+    after
+      tool.timeout ->
+        Process.exit(pid, :kill)
+
+        receive do
+          {:DOWN, ^monitor_ref, :process, ^pid, _reason} -> :ok
+        end
+
+        # A reply may have raced the kill signal and already be sitting in
+        # our mailbox. Drop it so nothing is left behind for a later receive
+        # in this process to match by accident.
+        receive do
+          {^call_ref, _outcome} -> :ok
+        after
+          0 -> :ok
+        end
+
+        {:timeout, tool.timeout}
     end
   end
 

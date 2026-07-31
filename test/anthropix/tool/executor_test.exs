@@ -48,6 +48,22 @@ defmodule Anthropix.Tool.ExecutorTest do
     %{"type" => "tool_use", "id" => id, "name" => name, "input" => input}
   end
 
+  # Runs Executor.run/2 in a process that is only *monitored*, never linked,
+  # from the test process. If run/3 is unsafe against a linked crash inside a
+  # tool, the process running it dies — but since we only monitor it, that
+  # shows up here as a missing :executor_result message, not as a dead test
+  # process.
+  defp run_isolated(uses, tools, opts \\ []) do
+    test_pid = self()
+    trap_exit? = Keyword.get(opts, :trap_exit, false)
+
+    spawn_monitor(fn ->
+      if trap_exit?, do: Process.flag(:trap_exit, true)
+      result = Executor.run(uses, tools)
+      send(test_pid, {:executor_result, result})
+    end)
+  end
+
   describe "run/3 results" do
     test "returns a tool_result carrying the encoded value" do
       tools = [tool("ok", fn _ -> {:ok, %{"temp" => 21}} end)]
@@ -222,6 +238,95 @@ defmodule Anthropix.Tool.ExecutorTest do
       assert failed["is_error"]
       assert succeeded["content"] == "fine"
       refute succeeded["is_error"]
+    end
+  end
+
+  describe "run/3 process isolation" do
+    test "a tool whose linked helper process crashes becomes an is_error, not a dead caller" do
+      tools = [
+        tool("linked_crash", fn _ ->
+          spawn_link(fn -> raise "helper blew up" end)
+          Process.sleep(50)
+          {:ok, "unreachable"}
+        end)
+      ]
+
+      run_isolated([tool_use("toolu_1", "linked_crash")], tools)
+
+      assert_receive {:executor_result, [result]}, 1_000
+      assert result["is_error"]
+    end
+
+    test "a healthy sibling in the same round still returns its result" do
+      tools = [
+        tool("linked_crash", fn _ ->
+          spawn_link(fn -> raise "helper blew up" end)
+          Process.sleep(50)
+          {:ok, "unreachable"}
+        end),
+        tool("fine", fn _ -> {:ok, "fine"} end)
+      ]
+
+      uses = [tool_use("toolu_crash", "linked_crash"), tool_use("toolu_fine", "fine")]
+      run_isolated(uses, tools)
+
+      assert_receive {:executor_result, [crashed, fine]}, 1_000
+      assert crashed["is_error"]
+      assert fine["content"] == "fine"
+      refute fine["is_error"]
+    end
+
+    test "an uncatchable self-exit with reason :normal becomes an is_error" do
+      tools = [tool("self_exit", fn _ -> Process.exit(self(), :normal) end)]
+
+      run_isolated([tool_use("toolu_1", "self_exit")], tools)
+
+      assert_receive {:executor_result, [result]}, 1_000
+      assert result["is_error"]
+      assert result["content"] == "The tool exited"
+    end
+
+    test "a timeout kills the worker without leaking a late reply into the mailbox" do
+      test_pid = self()
+
+      tools = [
+        tool(
+          "slow",
+          fn _ ->
+            send(test_pid, :tool_started)
+            Process.sleep(500)
+            send(test_pid, :tool_finished_sleep)
+            {:ok, "late"}
+          end,
+          timeout: 30
+        )
+      ]
+
+      assert [result] = Executor.run([tool_use("toolu_1", "slow")], tools)
+      assert result["content"] == "The tool timed out after 30ms"
+
+      assert_receive :tool_started, 100
+
+      # Long enough that, if the worker had not really been killed, it would
+      # have finished sleeping and sent :tool_finished_sleep by now.
+      refute_receive :tool_finished_sleep, 600
+      assert Process.info(self(), :messages) == {:messages, []}
+    end
+
+    test "the safety of a crashing tool does not depend on the caller trapping exits" do
+      tools = [
+        tool("linked_crash", fn _ ->
+          spawn_link(fn -> raise "helper blew up" end)
+          Process.sleep(50)
+          {:ok, "unreachable"}
+        end)
+      ]
+
+      for trap_exit? <- [false, true] do
+        run_isolated([tool_use("toolu_1", "linked_crash")], tools, trap_exit: trap_exit?)
+        assert_receive {:executor_result, [result]}, 1_000
+        assert result["is_error"]
+      end
     end
   end
 end
