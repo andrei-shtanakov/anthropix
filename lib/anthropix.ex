@@ -251,7 +251,13 @@ defmodule Anthropix do
       {"user-agent", "anthropix/#{@version}"},
     ],
     receive_timeout: 60_000,
+    retry: &__MODULE__.retry?/2,
   ]
+
+  # Req's own transient list, plus 529, which is how the API signals
+  # back-pressure. Req's :safe_transient default would skip all of these
+  # anyway, since every generative endpoint is a POST.
+  @retry_statuses [408, 429, 500, 502, 503, 504, 529]
 
   # Current none active by default
   @default_beta_tokens []
@@ -265,6 +271,12 @@ defmodule Anthropix do
   ```
 
   If given, a keyword list of options will be passed to `Req.new/1`.
+
+  Requests are retried on 408, 429, 500, 502, 503, 504 and 529 responses, and
+  on connection timeouts, using the exponential backoff and `retry-after`
+  handling built into `Req`. Streaming requests are not retried once the
+  connection has been established, as replaying one would deliver duplicate
+  events. Pass `retry: false` to switch retries off.
 
   ## Examples
 
@@ -429,6 +441,17 @@ defmodule Anthropix do
   end
 
   # Builds the request from the given params
+  @doc false
+  @spec retry?(Req.Request.t(), Req.Response.t() | Exception.t()) :: boolean()
+  def retry?(_request, %Req.Response{status: status}), do: status in @retry_statuses
+
+  # Only safe before a stream is under way - replaying the request would
+  # deliver the events the consumer has already seen a second time.
+  def retry?(%Req.Request{into: nil}, %Req.TransportError{reason: reason}),
+    do: reason in [:timeout, :econnrefused, :closed]
+
+  def retry?(_request, _exception), do: false
+
   @spec req(client(), atom(), Req.url(), keyword()) :: req_response()
   defp req(%__MODULE__{req: req}, method, url, opts) do
     opts = Keyword.merge(opts, method: method, url: url)
