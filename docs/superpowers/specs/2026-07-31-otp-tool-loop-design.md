@@ -266,10 +266,18 @@ A successful tool result becomes `tool_result` content as follows:
 - binary — sent as is
 - anything else — JSON encoded
 
-Encoding is wrapped so that neither an error tuple nor an exception escapes:
+Encoding failures are caught without ceremony: a value that cannot be JSON
+encoded produces an `is_error` result, never `inspect/1` output. An
+unconditional `inspect/1` fallback would hide bugs and could put sensitive
+structures on the wire.
+
+Some values fail to encode as a returned error tuple; some raise an exception.
+Both are normalised:
 
 ```elixir
-try do
+def encode_content(value) when is_binary(value), do: {:ok, value}
+
+def encode_content(value) do
   case Jason.encode(value) do
     {:ok, json} -> {:ok, json}
     {:error, _reason} -> {:error, :not_json_encodable}
@@ -278,11 +286,6 @@ rescue
   _exception -> {:error, :not_json_encodable}
 end
 ```
-
-Any exception is caught at this boundary: an encoder failure is an invalid tool
-result either way. A value that cannot be encoded produces an `is_error`
-result, never `inspect/1` output — an unconditional `inspect/1` fallback would
-hide bugs and could put sensitive structures on the wire.
 
 ## Error model
 
