@@ -26,7 +26,7 @@ defmodule Anthropix.Tool do
       doc: "What the tool does. Write it for the model, not for a colleague."
     ],
     input_schema: [
-      type: :any,
+      type: {:map, {:or, [:atom, :string]}, :any},
       required: true,
       doc: "JSON Schema describing the tool input."
     ],

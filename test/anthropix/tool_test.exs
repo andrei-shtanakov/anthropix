@@ -37,6 +37,11 @@ defmodule Anthropix.ToolTest do
       assert {:error, %NimbleOptions.ValidationError{}} =
                Tool.new(Keyword.delete(valid_opts(), :name))
     end
+
+    test "rejects a non-map input_schema" do
+      assert {:error, %NimbleOptions.ValidationError{}} =
+               Tool.new(valid_opts(input_schema: "not a map"))
+    end
   end
 
   describe "new!/1" do
