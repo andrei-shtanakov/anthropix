@@ -503,12 +503,12 @@ end
 - [ ] **Step 4: Run the tests and watch them pass**
 
 Run: `mix test test/anthropix/agent/machine_test.exs`
-Expected: PASS, 11 tests.
+Expected: PASS, 14 tests.
 
 - [ ] **Step 5: Verify the whole suite and a clean build**
 
 Run: `mix test && mix compile --force --warnings-as-errors && mix docs`
-Expected: 116 tests, 0 failures; both exit 0; no doc warnings. `Loop` still holds its own copy of the logic and is untouched.
+Expected: 119 tests, 0 failures; both exit 0; no doc warnings. `Loop` still holds its own copy of the logic and is untouched.
 
 - [ ] **Step 6: Commit**
 
@@ -582,7 +582,7 @@ An earlier version of this plan put the only check in `next_request/1` and claim
 - [ ] **Step 3: Verify the whole suite and a clean build**
 
 Run: `mix test && mix compile --force --warnings-as-errors && mix docs`
-Expected: 116 tests, 0 failures; both exit 0; no doc warnings.
+Expected: 119 tests, 0 failures; both exit 0; no doc warnings. Task 3 adds no tests: the count is unchanged from task 2, and any change to it means the rewrite altered behaviour.
 
 - [ ] **Step 4: Commit**
 
@@ -1397,7 +1397,7 @@ Expected: 0 failures; all exit 0; no doc warnings; the two new files format clea
 
 ## Final verification
 
-- [ ] `mix test` — 0 failures, 130 tests: 103 existing, +2 streaming usage (task 1), +11 machine (task 2), +8 dispatcher (task 4), +6 cancellation (task 5). The dispatcher's file holds 20, but 6 of those moved out of `executor_test.exs` rather than being new.
+- [ ] `mix test` — 0 failures, 133 tests: 103 existing, +2 streaming usage (task 1), +14 machine (task 2), +8 dispatcher (task 4), +6 cancellation (task 5). Tasks 3 and 6 add none — they are rewrites gated by existing tests. The dispatcher's file holds 20, but 6 of those moved out of `executor_test.exs` rather than being new.
 - [ ] `mix compile --force --warnings-as-errors` — exit 0
 - [ ] `mix docs` — exit 0, zero warnings
 - [ ] `mix format --check-formatted` on the two new files — clean
