@@ -149,7 +149,7 @@ Satisfies **C1**. Dispatcher only — `Session` is not touched.
 - Test: `test/anthropix/tool/dispatcher_test.exs`
 
 **Interfaces:**
-- Produces: `Dispatcher.drain(t()) :: {:continue, t()} | {:cancelled, t()}` and `Dispatcher.skipped(t()) :: [map()]`
+- Produces: `Dispatcher.drain(t()) :: {:continue, t()} | {:cancelled, t()}`. **No `skipped/1`** — see Step 3.
 
 - [ ] **Step 1: Write the failing tests**
 
@@ -205,7 +205,7 @@ Satisfies **C1**. Dispatcher only — `Session` is not touched.
       {:continue, drained} = Dispatcher.drain(state)
 
       # Drive the active entry to completion; its slot frees inside fill/1.
-      assert {:cancelled, settled} = drive_until_settled(drained)
+      assert {:cancelled, settled} = drain_until_cancelled(drained)
 
       assert settled.active == %{}
       refute_received {:ran, "queued"}
