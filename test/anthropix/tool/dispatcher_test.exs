@@ -284,6 +284,22 @@ defmodule Anthropix.Tool.DispatcherTest do
       assert {:continue, ^state} = Dispatcher.handle(state, {ref, {pid, {:outcome, outcome}}})
     end
 
+    test "a window of zero or less raises rather than deadlocking" do
+      # With no window, nothing is dispatched and the queue stays put: the
+      # verdict would be {:continue, _} for a batch no message will ever arrive
+      # for. Stage one raised ArgumentError on the same input; a silent deadlock
+      # would be the regression.
+      tools = [tool("t", fn _ -> {:ok, "v"} end)]
+      uses = [tool_use("toolu_1", "t")]
+
+      assert_raise ArgumentError, ~r/max_concurrency must be a positive integer/, fn ->
+        Dispatcher.start(uses, tools, 0)
+      end
+
+      assert_raise ArgumentError, fn -> Dispatcher.start(uses, tools, -1) end
+      assert_raise ArgumentError, fn -> Dispatcher.start(uses, tools, nil) end
+    end
+
     test "no stacktrace reaches the content" do
       tools = [tool("boom", fn _ -> raise "kaboom" end)]
 
@@ -312,7 +328,7 @@ defmodule Anthropix.Tool.DispatcherTest do
       {:continue, state} = Dispatcher.start(uses, tools, 1)
       assert_receive {:started, "t1"}, 500
 
-      state = Dispatcher.cancel(state)
+      assert {:continue, state} = Dispatcher.cancel(state)
 
       # Not just "nothing starts" (mode: :draining alone already guarantees
       # that via fill/1's short-circuit) but that the queue itself is gone —
@@ -340,7 +356,7 @@ defmodule Anthropix.Tool.DispatcherTest do
       {:continue, state} = Dispatcher.start([tool_use("toolu_1", "running")], tools, 1)
       assert_receive {:started, "running"}, 500
 
-      state = Dispatcher.cancel(state)
+      assert {:continue, state} = Dispatcher.cancel(state)
       assert {:cancelled, _state} = drain_until_cancelled(state)
 
       # It was not killed: it ran to completion.
@@ -351,10 +367,44 @@ defmodule Anthropix.Tool.DispatcherTest do
       tools = [tool("only", fn _ -> Process.sleep(40) && {:ok, "x"} end)]
       {:continue, state} = Dispatcher.start([tool_use("toolu_1", "only")], tools, 4)
 
-      assert {:cancelled, _state} = state |> Dispatcher.cancel() |> drain_until_cancelled()
+      assert {:continue, state} = Dispatcher.cancel(state)
+      assert {:cancelled, _state} = drain_until_cancelled(state)
     end
 
-    test "cancelling after completion does not change a successful outcome" do
+    test "with workers still running the verdict is :continue" do
+      # The driver is told to keep feeding messages in, and learns it from the
+      # verdict rather than by reading state.active for itself.
+      tools = [tool("running", fn _ -> Process.sleep(40) && {:ok, "x"} end)]
+      {:continue, state} = Dispatcher.start([tool_use("toolu_1", "running")], tools, 1)
+
+      assert {:continue, draining} = Dispatcher.cancel(state)
+      assert draining.mode == :draining
+      assert map_size(draining.active) == 1
+    end
+
+    test "with nothing left running the verdict is :cancelled immediately" do
+      # The reachable route to an empty active set is the second call: cancel,
+      # drain, then cancel again — what a Session does when a subscriber races a
+      # terminal event, since cancellation is meant to be idempotent. Nothing is
+      # running, so no message will ever arrive to tell the driver the drain is
+      # over; the verdict has to. A bare state would leave it waiting for one.
+      tools = [tool("only", fn _ -> {:ok, "x"} end)]
+
+      {:continue, state} = Dispatcher.start([tool_use("toolu_1", "only")], tools, 1)
+
+      assert {:continue, state} = Dispatcher.cancel(state)
+      assert {:cancelled, drained} = drain_until_cancelled(state)
+      assert map_size(drained.active) == 0
+
+      assert {:cancelled, ^drained} = Dispatcher.cancel(drained)
+    end
+
+    test "a batch that completes normally is undisturbed by the draining machinery" do
+      # Renamed from "cancelling after completion...", which never called
+      # cancel/1 — and could not: a completed batch returns {:complete, results}
+      # and carries no state to cancel. What it actually pins is the baseline
+      # the cancel/1 tests are read against: adding cancellation did not change
+      # what an uncancelled batch returns.
       tools = [tool("fast", fn _ -> {:ok, "fast"} end)]
 
       assert [result] = drain(Dispatcher.start([tool_use("toolu_1", "fast")], tools, 1))
@@ -367,7 +417,8 @@ defmodule Anthropix.Tool.DispatcherTest do
       tools = [tool("hung", fn _ -> Process.sleep(5_000) end, timeout: 60)]
       {:continue, state} = Dispatcher.start([tool_use("toolu_1", "hung")], tools, 1)
 
-      assert {:cancelled, _state} = state |> Dispatcher.cancel() |> drain_until_cancelled()
+      assert {:continue, state} = Dispatcher.cancel(state)
+      assert {:cancelled, _state} = drain_until_cancelled(state)
     end
   end
 
@@ -393,6 +444,74 @@ defmodule Anthropix.Tool.DispatcherTest do
       ref = Process.monitor(pid)
       assert_receive {:DOWN, ^ref, :process, ^pid, _reason}, 500
       refute_received {:finished, "long"}
+    end
+
+    test "no timeout message survives the shutdown" do
+      # Killing the worker is not enough on its own: its timer is still armed,
+      # and would fire into the mailbox of a driver that has stopped listening.
+      tools = [tool("hung", fn _ -> Process.sleep(5_000) end, timeout: 50)]
+      {:continue, state} = Dispatcher.start([tool_use("toolu_1", "hung")], tools, 1)
+      ref = state.ref
+
+      state = Dispatcher.shutdown(state)
+      assert state.active == %{}
+
+      # Well past the 50ms deadline the timer would have fired at.
+      refute_receive {^ref, {:tool_timeout, _pid}}, 200
+    end
+
+    test "no :DOWN for a killed worker reaches the driver" do
+      # The kill it performs would otherwise deliver a :DOWN into the mailbox of
+      # a driver with nothing left to match it against. The monitor has to go
+      # with the worker, and the state has to stop claiming to watch it.
+      tools = [tool("hung", fn _ -> Process.sleep(5_000) end, timeout: 5_000)]
+      {:continue, state} = Dispatcher.start([tool_use("toolu_1", "hung")], tools, 1)
+
+      [entry] = Map.values(state.active)
+      %{pid: pid, monitor_ref: monitor_ref} = entry
+
+      state = Dispatcher.shutdown(state)
+      assert state.monitors == %{}
+
+      # The test's own monitor confirms the worker really is gone, so the refute
+      # below cannot pass merely because nothing died. The reason is :killed or
+      # :noproc depending on whether the kill lands before this monitor does;
+      # either way it is dead.
+      own_ref = Process.monitor(pid)
+      assert_receive {:DOWN, ^own_ref, :process, ^pid, _reason}, 500
+
+      refute_receive {:DOWN, ^monitor_ref, :process, ^pid, _reason}, 200
+    end
+  end
+
+  describe "message hygiene" do
+    test "an outcome that beats an already-fired timer takes the timeout message back" do
+      # The microsecond-wide race, replayed deterministically: a 10ms deadline
+      # and a 40ms reply, with nothing draining the mailbox in between. By the
+      # time the driver looks, both messages are queued — and handling the
+      # outcome completes the batch, so the driver never receives again.
+      #
+      # Process.cancel_timer/1 returns false here, and without the flush that
+      # follows it the {ref, {:tool_timeout, pid}} stays in the caller's process
+      # forever: ref is unique to this dispatcher, so nothing can ever match it.
+      tools = [tool("late", fn _ -> Process.sleep(40) && {:ok, "late"} end, timeout: 10)]
+
+      {:continue, state} = Dispatcher.start([tool_use("toolu_1", "late")], tools, 1)
+      ref = state.ref
+      [pid] = Map.keys(state.active)
+
+      # Long enough for both, and read without draining either: consuming the
+      # timeout here would be the one thing the dispatcher must do itself.
+      Process.sleep(80)
+      {:messages, queued} = Process.info(self(), :messages)
+      assert {ref, {:tool_timeout, pid}} in queued, "the deadline must fire first"
+
+      assert_receive {^ref, {^pid, {:outcome, _outcome}}} = message, 500
+      assert {:complete, [result]} = Dispatcher.handle(state, message)
+      assert result["content"] == "late"
+
+      refute_received {^ref, {:tool_timeout, ^pid}}
+      refute_received {:DOWN, _monitor_ref, :process, ^pid, _reason}
     end
   end
 

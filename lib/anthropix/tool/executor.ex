@@ -53,12 +53,24 @@ defmodule Anthropix.Tool.Executor do
 
   defp step(state, message) do
     case Dispatcher.handle(state, message) do
-      {:continue, state} -> collect(state)
-      {:complete, results} -> results
-      # The synchronous path has no cancellation source, so this is
-      # unreachable — matched rather than left to raise, because a
-      # FunctionClauseError here would take the caller's whole batch down.
-      {:cancelled, state} -> collect(state)
+      {:continue, state} ->
+        collect(state)
+
+      {:complete, results} ->
+        results
+
+      # Unreachable: `:cancelled` follows only `cancel/1` or `shutdown/1`, and
+      # this driver calls neither — it has no cancellation source at all. Matched
+      # so the impossible case names itself instead of surfacing as a
+      # CaseClauseError from a `case` the reader has to reconstruct.
+      #
+      # It raises rather than looping. Calling collect/1 on a cancelled state
+      # would re-enter the receive with nothing outstanding and no `after`,
+      # hanging the caller's process forever — strictly worse than the crash it
+      # would be avoiding.
+      {:cancelled, _state} ->
+        raise "Anthropix.Tool.Executor cannot cancel: it received a :cancelled verdict " <>
+                "from a dispatcher it never cancelled"
     end
   end
 end

@@ -42,7 +42,8 @@ defmodule Anthropix.Tool.Dispatcher do
   return would leave the driver waiting forever for a message nothing sends.
   """
   @spec start([map()], [Tool.t()], pos_integer()) :: {:continue, t()} | {:complete, [map()]}
-  def start(tool_uses, tools, max_concurrency) do
+  def start(tool_uses, tools, max_concurrency)
+      when is_integer(max_concurrency) and max_concurrency > 0 do
     queue = Enum.with_index(tool_uses, fn use, index -> {index, use} end)
 
     %__MODULE__{
@@ -53,6 +54,19 @@ defmodule Anthropix.Tool.Dispatcher do
     }
     |> fill()
     |> settle()
+  end
+
+  # A window of zero or less leaves a non-empty queue with nothing dispatched
+  # and no message ever arriving: a blocking driver would wait forever, and a
+  # GenServer driver would sit on a request that can never finish. Unreachable
+  # through the public API — `Agent` validates the option and `Executor` floors
+  # it at 1 — but this is the dispatcher's own boundary, and phase B's `Session`
+  # computes its own window. Stage one raised `ArgumentError` from
+  # `async_stream` on the same input; raising is much the better of the two
+  # failure modes, so it keeps raising.
+  def start(_tool_uses, _tools, max_concurrency) do
+    raise ArgumentError,
+          "max_concurrency must be a positive integer, got: #{inspect(max_concurrency)}"
   end
 
   @doc """
@@ -93,8 +107,7 @@ defmodule Anthropix.Tool.Dispatcher do
         settle(state)
 
       {:ok, entry} ->
-        cancel_timer(entry.timer_ref)
-        Process.demonitor(entry.monitor_ref, [:flush])
+        cancel_timer(state, entry)
 
         state
         |> put_result(entry, outcome)
@@ -136,7 +149,7 @@ defmodule Anthropix.Tool.Dispatcher do
         state |> drop(pid) |> fill() |> settle()
 
       {:ok, entry} ->
-        cancel_timer(entry.timer_ref)
+        cancel_timer(state, entry)
 
         state
         |> put_result(entry, {:exit, reason})
@@ -153,27 +166,48 @@ defmodule Anthropix.Tool.Dispatcher do
   deadline. Their timers are deliberately *not* cancelled — they are what bounds
   the drain, and without them one hung tool would hold the caller open forever.
   Their results are collected but never returned.
+
+  Returns a verdict rather than a bare state, for the same reason `start/3`
+  does: cancelling a batch whose workers have all already finished is done the
+  moment it is asked for, and no message will arrive to tell the driver so. A
+  driver handles the two the same way it handles `handle/2`'s — `{:continue, _}`
+  means keep feeding messages in, `{:cancelled, _}` means the drain is over —
+  and never has to read `active` to find out which it got.
   """
-  @spec cancel(t()) :: t()
-  def cancel(%__MODULE__{} = state), do: %{state | mode: :draining, queue: []}
+  @spec cancel(t()) :: {:continue, t()} | {:cancelled, t()}
+  def cancel(%__MODULE__{} = state), do: settle(%{state | mode: :draining, queue: []})
 
   @doc """
-  Kills every active worker and cancels their timers.
+  Kills every active worker, cancels their timers and drops their monitors.
 
   The hard counterpart to `cancel/1`, for when the owner is gone and there is
-  nothing left to drain for.
+  nothing left to drain for. Nothing is left behind to arrive later: no verdict
+  is returned because there is nothing further to drive.
   """
   @spec shutdown(t()) :: t()
   def shutdown(%__MODULE__{} = state) do
-    Enum.each(state.active, fn {_ref, entry} ->
-      cancel_timer(entry.timer_ref)
-      Process.demonitor(entry.monitor_ref, [:flush])
-      Process.exit(entry.pid, :kill)
-    end)
+    state =
+      Enum.reduce(state.active, state, fn {pid, entry}, state ->
+        cancel_timer(state, entry)
+        state = drop(state, pid)
+        Process.exit(entry.pid, :kill)
+        state
+      end)
 
-    %{state | active: %{}, queue: [], mode: :draining}
+    %{state | queue: [], mode: :draining}
   end
 
+  # Defence in depth, and currently unpinnable: both paths into `:draining` —
+  # `cancel/1` and `shutdown/1` — clear the queue themselves, so `fill/1` can
+  # never be reached in this mode with anything left to dispatch. Delete this
+  # clause and the suite stays green, because the `cond` below takes its
+  # `queue == []` branch instead. No test protects it and none can.
+  #
+  # Keep it anyway. "Nothing further is started" is the promise `cancel/1` makes
+  # to its caller, not an accident of how the queue happens to be emptied; this
+  # clause is where that promise is kept. It becomes load-bearing the moment a
+  # third path into `:draining` appears, or one of the two stops clearing the
+  # queue. It is not dead code.
   defp fill(%__MODULE__{mode: :draining} = state), do: state
 
   defp fill(%__MODULE__{} = state) do
@@ -245,10 +279,52 @@ defmodule Anthropix.Tool.Dispatcher do
 
   defp put_entry(state, entry), do: %{state | active: Map.put(state.active, entry.pid, entry)}
 
-  defp drop(state, pid), do: %{state | active: Map.delete(state.active, pid)}
+  # Clears the entry from **both** maps, and gives up its monitor. `monitors` is
+  # what a driver's selective receive asks "am I still watching anyone" — in
+  # `Executor.collect/1` today and in phase B's `Session` — so an entry left
+  # behind after its outcome would make that guard lie.
+  #
+  # Demonitoring here is safe because `drop/2` is never reached while a `:DOWN`
+  # is still wanted: the timeout path deliberately keeps its entry, and its
+  # armed monitor, until `handle_down/4` absorbs the `:DOWN`, and `handle_down/4`
+  # only drops once it has one. `[:flush]` takes back a `:DOWN` that was already
+  # on its way, so nothing of ours is left in the driver's mailbox either.
+  defp drop(state, pid) do
+    case Map.pop(state.active, pid) do
+      {nil, active} ->
+        %{state | active: active}
 
-  defp cancel_timer(nil), do: :ok
-  defp cancel_timer(ref), do: Process.cancel_timer(ref)
+      {entry, active} ->
+        Process.demonitor(entry.monitor_ref, [:flush])
+        %{state | active: active, monitors: Map.delete(state.monitors, entry.monitor_ref)}
+    end
+  end
+
+  # `Process.cancel_timer/1` returns false when the timer has already fired: the
+  # `{ref, {:tool_timeout, pid}}` is already in the driver's mailbox. If this was
+  # the last active entry, the driver's next verdict is `{:complete, _}` and it
+  # stops receiving — leaving a message that, because `ref` is unique to this
+  # dispatcher, nothing will ever match again. Harmless in a blocking driver;
+  # fatal in a `GenServer` whose `handle_info/2` has no catch-all. So take it
+  # back out here rather than requiring every driver to tolerate it.
+  defp cancel_timer(%__MODULE__{}, %{timer_ref: nil}), do: :ok
+
+  defp cancel_timer(%__MODULE__{ref: ref}, %{timer_ref: timer_ref, pid: pid}) do
+    case Process.cancel_timer(timer_ref) do
+      false -> flush_timeout(ref, pid)
+      _remaining_ms -> :ok
+    end
+  end
+
+  # The selective receive is what makes this safe in the caller's own process:
+  # it can only ever take this dispatcher's timeout for this one worker.
+  defp flush_timeout(ref, pid) do
+    receive do
+      {^ref, {:tool_timeout, ^pid}} -> :ok
+    after
+      0 -> :ok
+    end
+  end
 
   defp run_tool(tool, input) do
     try do
@@ -264,9 +340,7 @@ defmodule Anthropix.Tool.Dispatcher do
   # ---- result shaping, moved verbatim from Executor ----
   #
   # This lives here, not in Executor, because both drivers need it and leaving
-  # it in Executor would make this module depend on its own driver. Executor
-  # keeps its own copy until task 6 moves it onto this dispatcher; that
-  # duplication is transitional, not a defect.
+  # it in Executor would make this module depend on its own driver.
 
   @doc """
   Turns a tool return value into `tool_result` content.
