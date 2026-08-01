@@ -49,18 +49,54 @@ defmodule Anthropix.SessionTest do
     end
 
     test "thinking deltas are withheld unless the session asked for them" do
-      pid = session(:messages, emit_thinking: false)
+      # `:messages` has no thinking_delta events at all, so a refute against it
+      # cannot fail for any implementation — it would pass even if emit_thinking
+      # were ignored entirely. `:messages_thinking` actually has some to withhold.
+      pid = session(:messages_thinking, emit_thinking: false)
       {:ok, ref} = Session.send(pid, "Think about it.")
 
       assert_receive {:anthropix, ^pid, ^ref, {:done, %Result{}}}, 1_000
       refute_received {:anthropix, ^pid, ^ref, {:thinking_delta, _}}
     end
 
-    test "a second request while one is active is refused" do
-      pid = session(:messages)
+    test "thinking deltas reach the subscriber when the session asked for them" do
+      pid = session(:messages_thinking, emit_thinking: true)
+      {:ok, ref} = Session.send(pid, "Think about it.")
 
-      assert {:ok, _ref} = Session.send(pid, "First.")
+      assert_receive {:anthropix, ^pid, ^ref, {:thinking_delta, _text}}, 500
+      assert_receive {:anthropix, ^pid, ^ref, {:done, %Result{}}}, 1_000
+    end
+
+    test "a second request while one is active is refused" do
+      # A plug that reports it started, then blocks until the test releases it,
+      # so the first request is structurally still in flight — not merely likely
+      # to be — when the second `send/3` is issued. `Session.send/3` starts the
+      # request Task before it replies (`advance/1` runs inside `handle_call/3`),
+      # so without this gate the session's mailbox races the Task's own result
+      # against the second call: whichever lands first decides the outcome, and
+      # a wall-clock margin of a few hundred microseconds is not something a test
+      # may depend on.
+      test_pid = self()
+
+      gate = fn conn ->
+        send(test_pid, {:request_started, self()})
+
+        receive do
+          :release -> Mock.stream(conn, :messages)
+        after
+          2_000 -> raise "never released"
+        end
+      end
+
+      pid = Mock.client(gate) |> start_session([])
+
+      assert {:ok, ref} = Session.send(pid, "First.")
+      assert_receive {:request_started, task_pid}, 500
+
       assert {:error, :busy} = Session.send(pid, "Second.")
+
+      send(task_pid, :release)
+      assert_receive {:anthropix, ^pid, ^ref, {:done, %Result{}}}, 1_000
     end
 
     test "a failed request is terminal for the ref and the session survives" do
@@ -75,6 +111,44 @@ defmodule Anthropix.SessionTest do
 
       # The session is free again: a terminal event releases the request slot.
       assert {:ok, _new_ref} = Session.send(pid, "Try again.")
+    end
+
+    test "a second request carries the first request's input, not its outcome" do
+      # Pinning today's behaviour, not Task 5's target behaviour: `terminate_
+      # request/2` keeps `state.machine`, but `Machine.finish/2` never writes
+      # the final assistant turn back into the machine's own messages — only
+      # into the `Result` it returns. So the history the next `send/3` builds
+      # from is the previous request's original input, and two user turns end
+      # up back to back with no assistant turn between them. When Task 5 folds
+      # the answer back into history, this test's assertion is what should
+      # change — deliberately, not as a surprise.
+      test_pid = self()
+
+      plug = fn conn ->
+        opts = Plug.Parsers.init(parsers: [:json], json_decoder: Jason)
+        conn = Plug.Parsers.call(conn, opts)
+        send(test_pid, {:request_messages, conn.body_params["messages"]})
+        Mock.stream(conn, :messages)
+      end
+
+      pid = Mock.client(plug) |> start_session([])
+
+      {:ok, ref1} = Session.send(pid, "First question.")
+      assert_receive {:request_messages, first_request_messages}, 500
+      assert_receive {:anthropix, ^pid, ^ref1, {:done, %Result{}}}, 1_000
+
+      {:ok, ref2} = Session.send(pid, "Second question.")
+      assert_receive {:request_messages, second_request_messages}, 500
+      assert_receive {:anthropix, ^pid, ^ref2, {:done, %Result{}}}, 1_000
+
+      assert first_request_messages == [
+               %{"role" => "user", "content" => "First question."}
+             ]
+
+      assert second_request_messages == [
+               %{"role" => "user", "content" => "First question."},
+               %{"role" => "user", "content" => "Second question."}
+             ]
     end
   end
 end

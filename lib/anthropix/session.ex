@@ -23,13 +23,31 @@ defmodule Anthropix.Session do
       {:anthropix, session, ref, {:done, result}}
       {:anthropix, session, ref, {:error, error}}
 
-  For every accepted ref exactly one of `{:done, _}` or `{:error, _}` is
-  delivered, and no event for that ref follows it.
+  For every accepted ref, no event follows its `{:done, _}` or `{:error, _}` —
+  that much holds unconditionally, by construction: one place clears the ref
+  and emits the terminal event together. Delivery of that terminal event is
+  **not** unconditional today: the request Task is linked, and if it crashes
+  outright rather than returning `{:error, _}` — a malformed SSE frame
+  reaching `Jason.decode!/1` inside `Anthropix.chat/2`'s stream handler, for
+  one reachable example — the session goes down with it before anything
+  reaches the subscriber, and takes its own linked owner down too. Surviving
+  that without exiting is reserved for phase B2.
 
   `{:tool_result, _, _, :ok | :error}` carries no payload — enough to render
   "✓ get_weather" without putting tool output in a UI or a log by default.
   **This is noise reduction, not a security boundary:** `{:done, result}`
   carries the whole conversation, tool results included.
+
+  > #### `:tools` is not wired up yet {: .warning}
+  >
+  > TODO(task-4): delete this note once tool rounds are implemented — it
+  > describes a gap, not a feature.
+  >
+  > `:tools` is a validated `start_link/2` option and `{:tool_call, ...}` /
+  > `{:tool_result, ...}` are real message shapes above, but no code path
+  > emits them yet. Starting a session with `:tools` today runs fine right up
+  > until the model actually asks for one — then the session hits an
+  > unhandled branch and exits, taking its linked owner down with it.
 
   ## Example
 
@@ -105,6 +123,8 @@ defmodule Anthropix.Session do
   `opts` carries the session's own options — `:tools`, `:subscriber`,
   `:max_iterations`, `:max_concurrency`, `:emit_thinking` — and, alongside
   them, the base API params: `:model`, `:system`, `:max_tokens` and the rest.
+  See the moduledoc warning above: `:tools` is accepted and validated, but not
+  yet wired to a tool round.
 
   The API params are fixed for the life of the session. `send/3` varies only
   the message; a conversation that needs a different model or system prompt is
@@ -124,6 +144,10 @@ defmodule Anthropix.Session do
 
   `message` is either a string, which becomes a user turn, or a list of content
   blocks for a turn that carries more than text.
+
+  Continuity across requests is not yet implemented: a finished request's
+  history is its own *input*, not its outcome, so the next `send/3` on the
+  same session builds on what was asked, not on what the model answered.
   """
   @spec send(GenServer.server(), String.t() | [map()], keyword()) ::
           {:ok, reference()} | {:error, :busy}
