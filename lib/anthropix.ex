@@ -643,7 +643,7 @@ defmodule Anthropix do
     Map.merge(previous, current)
   end
 
-  # Recieve messages into a stream
+  # Receive messages into a stream
   defp stream_next(%Task{pid: pid, ref: ref} = task) do
     receive do
       # The response status is 200 - the failure is reported mid-stream, so it

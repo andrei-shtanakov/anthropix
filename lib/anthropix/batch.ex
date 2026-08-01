@@ -267,7 +267,7 @@ defmodule Anthropix.Batch do
     end
   end
 
-  # Recieve messages into a stream
+  # Receive messages into a stream
   defp stream_next(%Task{pid: pid, ref: ref} = task) do
     receive do
       {^pid, {:data, data}} ->
