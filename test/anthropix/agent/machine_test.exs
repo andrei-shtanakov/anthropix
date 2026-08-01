@@ -25,13 +25,46 @@ defmodule Anthropix.Agent.MachineTest do
       assert {:error, %Error{iterations: 1}} = Machine.request_failed(state, :boom)
     end
 
-    test "refuses to exceed the budget" do
-      {:ok, _req, state} = Machine.next_request(machine(max_iterations: 1))
-      {:call_tools, _uses, state} = Machine.response(state, response("tool_use", [tool_use()]))
-      state = Machine.tools_done(state, [%{"type" => "tool_result", "tool_use_id" => "toolu_1"}])
+    test "refuses to start a request once the budget is spent" do
+      state = machine(max_iterations: 0)
+      assert {:error, %Error{reason: :max_iterations}} = Machine.next_request(state)
+    end
+  end
 
-      assert {:error, %Error{reason: :max_iterations, iterations: 1}} =
-               Machine.next_request(state)
+  describe "the iteration budget" do
+    test "does not authorise a tool round once the budget is spent" do
+      # max_iterations: 1 — the first response already spends the budget, so its
+      # tools must not be authorised at all: their results could never be
+      # delivered to the model, and running them would spend real side effects
+      # for nothing.
+      {:ok, _req, state} = Machine.next_request(machine(max_iterations: 1))
+
+      result = Machine.response(state, response("tool_use", [tool_use()]))
+
+      assert {:error, %Error{reason: :max_iterations, iterations: 1}} = result
+      refute match?({:call_tools, _uses, _state}, result)
+    end
+
+    test "the budget error still carries the call that was made" do
+      {:ok, _req, state} = Machine.next_request(machine(max_iterations: 1))
+      usage = %{"input_tokens" => 7, "output_tokens" => 3}
+
+      assert {:error, %Error{} = error} =
+               Machine.response(state, response("tool_use", [tool_use()], usage))
+
+      # The API call happened and is accounted for.
+      assert error.iterations == 1
+      assert error.usage == usage
+      assert error.response["id"] == "msg_1"
+      # The unfinished assistant turn is not committed.
+      assert error.messages == @user
+    end
+
+    test "a round is authorised while the budget still allows another call" do
+      {:ok, _req, state} = Machine.next_request(machine(max_iterations: 2))
+
+      assert {:call_tools, [_use], _state} =
+               Machine.response(state, response("tool_use", [tool_use()]))
     end
   end
 

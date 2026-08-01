@@ -59,7 +59,7 @@ defmodule Anthropix.Agent.Machine do
         {:error, error(state, :inconsistent_response)}
 
       {"tool_use", tool_uses} ->
-        {:call_tools, tool_uses, %{state | pending: response}}
+        authorise_tools(state, tool_uses, response)
 
       {_stop_reason, []} ->
         {:done, finish(response, state)}
@@ -71,6 +71,20 @@ defmodule Anthropix.Agent.Machine do
 
   @spec request_failed(t(), term()) :: {:error, Error.t()}
   def request_failed(%__MODULE__{} = state, reason), do: {:error, error(state, reason)}
+
+  # The budget is checked here, before the tools are authorised, so a round whose
+  # results could never be delivered is never started. Checking it only in
+  # next_request/1 fires exactly one round too late: that is reached after
+  # tools_done/2, by which time the tools have already run and spent whatever
+  # side effects they have.
+  defp authorise_tools(%__MODULE__{iterations: i, max_iterations: max} = state, _uses, _response)
+       when i >= max do
+    {:error, error(state, :max_iterations)}
+  end
+
+  defp authorise_tools(%__MODULE__{} = state, tool_uses, response) do
+    {:call_tools, tool_uses, %{state | pending: response}}
+  end
 
   @doc """
   Commits the pending round: the assistant turn and its tool results, together.
@@ -93,8 +107,11 @@ defmodule Anthropix.Agent.Machine do
   @doc """
   The conversation so far, up to the last completed round.
 
-  A round in flight is never included: `messages` grow only in `tools_done/2`,
-  which appends both of its messages at once, and in `finish/2`.
+  A round in flight is never included: `state.messages` grows only in
+  `tools_done/2`, which appends both of its messages at once. `finish/2` does
+  not write back into `state.messages` — it appends the final assistant turn
+  only to the `Result` it returns, since the machine itself is discarded once
+  the conversation is `:done`.
   """
   @spec history(t()) :: [map()]
   def history(%__MODULE__{messages: messages}), do: messages
