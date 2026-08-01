@@ -282,6 +282,52 @@ defmodule Anthropix.Mock do
         %{"type" => "tool_use", "id" => "toolu_cut", "name" => "get_weather", "input" => %{}}
       ],
       "usage" => %{"input_tokens" => 5, "output_tokens" => 5}
+    },
+    # The non-streamed form of the `{:agent, :weather, _}` entries in
+    # @stream_mocks below: the same two-round conversation, as the API returns
+    # it when `stream` is false. Both are hand-derived from those SSE events by
+    # the API's documented assembly rules, so that the path-equivalence test has
+    # one conversation to run down two transports rather than two conversations
+    # it could only compare loosely:
+    #
+    #   * `content` is the assembled blocks — `input` is the parsed
+    #     `input_json_delta` payload, `text` the joined `text_delta`s.
+    #   * `stop_reason` and `stop_sequence` come from `message_delta`.
+    #   * `usage` is `message_start`'s, with `message_delta`'s applied over it.
+    #     `message_delta` carries a cumulative snapshot, not an increment, so
+    #     the final `output_tokens` is its value (5, 10) and not a sum with the
+    #     partial count `message_start` reported (1). This is the field the
+    #     equivalence test exists to watch: getting it wrong here would let a
+    #     streaming path that double-counted usage still look correct.
+    #
+    # If either stream fixture changes, change these to match, or the two paths
+    # stop describing the same conversation and the test stops meaning anything.
+    {:agent, :weather, 1} => %{
+      "id" => "msg_agent_weather_1",
+      "type" => "message",
+      "role" => "assistant",
+      "model" => "claude-3-haiku-20240307",
+      "stop_reason" => "tool_use",
+      "stop_sequence" => nil,
+      "content" => [
+        %{
+          "type" => "tool_use",
+          "id" => "toolu_agent_weather",
+          "name" => "get_weather",
+          "input" => %{"location" => "London"}
+        }
+      ],
+      "usage" => %{"input_tokens" => 10, "output_tokens" => 5}
+    },
+    {:agent, :weather, 3} => %{
+      "id" => "msg_agent_weather_2",
+      "type" => "message",
+      "role" => "assistant",
+      "model" => "claude-3-haiku-20240307",
+      "stop_reason" => "end_turn",
+      "stop_sequence" => nil,
+      "content" => [%{"type" => "text", "text" => "It is 17 degrees and raining in London."}],
+      "usage" => %{"input_tokens" => 20, "output_tokens" => 10}
     }
   }
 

@@ -403,4 +403,123 @@ defmodule Anthropix.SessionTest do
       assert_receive {:anthropix, ^pid, ^ref, {:done, %Result{}}}, 1_000
     end
   end
+
+  describe "path equivalence" do
+    # A plug that reports the request body to the test before answering it, so
+    # the two transports can be compared on what they send as well as on what
+    # they return. `Plug.Parsers.call/2` returns an already-parsed conn
+    # untouched, so parsing here and again inside `Mock` is safe.
+    defp recording(tag, responder) do
+      test_pid = self()
+
+      fn conn ->
+        opts = Plug.Parsers.init(parsers: [:json], json_decoder: Jason)
+        conn = Plug.Parsers.call(conn, opts)
+        Kernel.send(test_pid, {:request, tag, conn.body_params})
+        responder.(conn)
+      end
+    end
+
+    test "a tool conversation ends the same way through Agent.chat/3 and through Session" do
+      # The two transports share Machine and Dispatcher precisely so they cannot
+      # disagree. This is the test that catches them drifting.
+      #
+      # `{:agent, :weather}` names one conversation held in two forms: the
+      # turn-counted streaming fixture, and the synchronous fixture derived from
+      # it by the API's own assembly rules (see the comment above them in
+      # `Anthropix.Mock`). Because the two fixtures are the same conversation,
+      # everything compared below is the transport's doing and nothing is the
+      # scenario's — which is the only footing on which `==` is worth asserting.
+      #
+      # One tool round, deliberately: a bare text answer would exercise neither
+      # `Machine.tools_done/2`, nor the dispatcher, nor usage summed over more
+      # than one response.
+      tool =
+        Anthropix.Tool.new!(
+          name: "get_weather",
+          description: "Get the weather",
+          input_schema: %{"type" => "object"},
+          function: fn _ -> {:ok, "17 degrees and raining"} end
+        )
+
+      params = [model: "claude-3-haiku-20240307", max_tokens: 1024]
+      question = "What is the weather in London?"
+
+      sync_client = Mock.client(recording(:sync, &Mock.respond(&1, {:agent, :weather})))
+      agent = Anthropix.Agent.init(sync_client, [tool], max_iterations: 5)
+
+      {:ok, sync} =
+        Anthropix.Agent.chat(agent, params ++ [messages: [%{role: "user", content: question}]])
+
+      stream_client = Mock.client(recording(:stream, &Mock.stream(&1, {:agent, :weather})))
+      pid = start_session(stream_client, tools: [tool])
+
+      {:ok, ref} = Session.send(pid, question)
+      assert_receive {:anthropix, ^pid, ^ref, {:done, streamed}}, 2_000
+
+      # The final answer, and the whole assembled response it was read from.
+      # `content`, `stop_reason` and `usage` on the streamed side are built up
+      # from `message_start`, the deltas and `message_delta`; `id`, `model`,
+      # `role` and `type` are carried through from `message_start`. All of it
+      # has to arrive at the shape the synchronous path is handed whole.
+      assert Anthropix.Agent.Result.text(streamed) == Anthropix.Agent.Result.text(sync)
+      assert streamed.response["stop_reason"] == sync.response["stop_reason"]
+      assert streamed.response == sync.response
+
+      # Usage is the field most likely to drift, because the streaming path
+      # assembles it from `message_start` plus `message_delta` while the
+      # synchronous path reads it whole, and the two merges are deliberate
+      # opposites: `Anthropix.merge_stream_usage/2` overwrites within one
+      # response, `Machine.sum_turn_usage/2` adds across responses. The
+      # expected numbers are named outright rather than left as "whatever both
+      # produced": input 10 + 20, output 5 + 10. An output of 17 would mean the
+      # streaming path had added `message_delta`'s cumulative snapshot to
+      # `message_start`'s partial count instead of overwriting it.
+      assert streamed.usage == sync.usage
+      assert sync.usage == %{"input_tokens" => 30, "output_tokens" => 15}
+
+      # The conversation itself, not merely its length. A caller resuming from
+      # one path's `messages` must be able to resume from the other's, so the
+      # roles, the assistant turn's `tool_use` blocks and the user turn's
+      # `tool_result` blocks all have to agree — a length check alone would
+      # pass on two transcripts that no longer describe the same exchange.
+      assert length(streamed.messages) == length(sync.messages)
+      assert Enum.map(streamed.messages, & &1.role) == Enum.map(sync.messages, & &1.role)
+      assert Enum.map(sync.messages, & &1.role) == ["user", "assistant", "user", "assistant"]
+
+      assert [_question, streamed_tool_use, streamed_tool_result, _answer] = streamed.messages
+      assert [_question, sync_tool_use, sync_tool_result, _answer] = sync.messages
+      assert streamed_tool_use.content == sync_tool_use.content
+      assert [%{"type" => "tool_use", "name" => "get_weather"}] = sync_tool_use.content
+      assert streamed_tool_result.content == sync_tool_result.content
+
+      # A successful result carries no `is_error` key at all — `Dispatcher`
+      # sets it only on failures — so the success shape is pinned positively
+      # rather than by asserting a key that is absent on both sides.
+      assert [%{"type" => "tool_result", "content" => "17 degrees and raining"}] =
+               sync_tool_result.content
+
+      refute Enum.any?(sync_tool_result.content, &Map.has_key?(&1, "is_error"))
+
+      assert streamed.messages == sync.messages
+
+      # Nothing above distinguishes the two `%Result{}` structs, so say so
+      # directly: whatever fields `Result` grows later are covered by this.
+      assert streamed == sync
+
+      # And they agree going up, too — the same two requests carrying the same
+      # conversation. `:stream` is the one key that must differ, and is the
+      # only thing dropped before comparing; `:tools` and the API params are
+      # compared along with everything else.
+      assert_received {:request, :sync, sync_round_1}
+      assert_received {:request, :sync, sync_round_2}
+      assert_received {:request, :stream, streamed_round_1}
+      assert_received {:request, :stream, streamed_round_2}
+
+      assert Map.delete(streamed_round_1, "stream") == Map.delete(sync_round_1, "stream")
+      assert Map.delete(streamed_round_2, "stream") == Map.delete(sync_round_2, "stream")
+      assert sync_round_1["stream"] == false
+      assert streamed_round_1["stream"] == true
+    end
+  end
 end
