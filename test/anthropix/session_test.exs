@@ -631,6 +631,208 @@ defmodule Anthropix.SessionTest do
     end
   end
 
+  describe "signals" do
+    # A tool that reports its own pid and then never returns, so a round can be
+    # held open while the session is taken down under it. `timeout: 60_000`
+    # keeps the dispatcher's own timer from firing first and completing the
+    # round for reasons that have nothing to do with what is being measured.
+    defp slow_tool(test_pid) do
+      Anthropix.Tool.new!(
+        name: "get_weather",
+        description: "Get the weather",
+        input_schema: %{"type" => "object"},
+        function: fn _input ->
+          Kernel.send(test_pid, {:worker, self()})
+          Process.sleep(30_000)
+          {:ok, "never"}
+        end,
+        timeout: 60_000
+      )
+    end
+
+    # Starts the session from a process the test owns and can kill, and hands
+    # back both. `start_session/2` cannot be used for the owner rows of the
+    # signal table: it starts the session under ExUnit's supervisor, which
+    # makes that supervisor the parent, and the parent is precisely what these
+    # tests need to be able to end.
+    defp start_session_under_owner(client, opts) do
+      test_pid = self()
+      opts = @defaults |> Keyword.merge(subscriber: test_pid) |> Keyword.merge(opts)
+
+      owner =
+        spawn(fn ->
+          {:ok, pid} = Session.start_link(client, opts)
+          Kernel.send(test_pid, {:session, pid})
+
+          receive do
+            :finish -> :ok
+          after
+            10_000 -> :ok
+          end
+        end)
+
+      assert_receive {:session, pid}, 1_000
+      {owner, pid}
+    end
+
+    test "the owner exiting :normal mid request stops the session and its stream task" do
+      # What this pins: `Process.flag(:trap_exit, true)` in `init/1`, and the
+      # cleanup that `terminate/2` -> `__release__/1` then performs. Without
+      # the flag, a `:normal` exit signal from a linked process is discarded
+      # outright, so both the session and its in-flight request Task survive
+      # their owner.
+      #
+      # What it does NOT pin, despite looking as though it might: anything
+      # about how the `{:EXIT, _, _}` clauses in `handle_info/2` are scoped or
+      # ordered. A parent's exit never reaches `handle_info/2` — `:gen_server`
+      # matches `{:EXIT, Parent, Reason}` in its own loop and calls
+      # `terminate/2` directly — and this session's owner is always its
+      # parent, since `start_link/2` passes the caller. No message travels
+      # through those clauses on this path, so no arrangement of them could
+      # change this result either way.
+      test_pid = self()
+      {owner, pid} = start_session_under_owner(Mock.client(gated_stream(test_pid)), [])
+
+      {:ok, _ref} = Session.send(pid, "Write a haiku about the sky.")
+      assert_receive {:request_started, task_pid}, 500
+
+      session_ref = Process.monitor(pid)
+      task_ref = Process.monitor(task_pid)
+
+      # The owner's fun returns, so it exits `:normal` — the reason an
+      # untrapped link ignores, and the one this row says must still clean up.
+      Kernel.send(owner, :finish)
+
+      assert_receive {:DOWN, ^session_ref, :process, ^pid, _reason}, 1_000
+      assert_receive {:DOWN, ^task_ref, :process, ^task_pid, _reason}, 1_000
+    end
+
+    test "the owner crashing mid tool round kills the tool workers" do
+      # The same mechanism as above, covering the half nothing else can:
+      # tool workers are `spawn_monitor`'d and never linked, so the runtime
+      # kills nothing for them when the session goes. Only `terminate/2` ->
+      # `__release__/1` -> `Dispatcher.shutdown/1` does, and only `trap_exit`
+      # gets the session to `terminate/2` on an owner exit at all. The same
+      # caveat applies: this pins the flag and the cleanup, not `handle_info/2`
+      # clause scoping, because no message reaches those clauses here.
+      test_pid = self()
+      client = Mock.client(&Mock.stream(&1, {:agent, :weather}))
+      {owner, pid} = start_session_under_owner(client, tools: [slow_tool(test_pid)])
+
+      {:ok, _ref} = Session.send(pid, "What is the weather in London?")
+      assert_receive {:worker, worker_pid}, 2_000
+      worker_ref = Process.monitor(worker_pid)
+
+      # A session that terminates on an abnormal reason reports it, dumping its
+      # whole state — correct, and a screenful of noise for a run in which
+      # nothing went wrong. Captured, not silenced: this is the only place the
+      # suite provokes it on purpose.
+      ExUnit.CaptureLog.capture_log(fn ->
+        Process.exit(owner, :boom)
+
+        assert_receive {:DOWN, ^worker_ref, :process, ^worker_pid, _reason}, 1_000
+      end)
+    end
+
+    test "a request task that dies without a result fails the round and the session lives" do
+      # The row that separates a task's exit from a task's failure: this task
+      # is killed before it can send anything back, so `stream_task` still
+      # holds its pid when the exit arrives, and that — not the exit reason —
+      # is what makes the round a failure. The subscriber gets the terminal
+      # event it is owed and the session stays up for the next request.
+      test_pid = self()
+      pid = Mock.client(gated_stream(test_pid)) |> start_session([])
+
+      {:ok, ref} = Session.send(pid, "Write a haiku about the sky.")
+      assert_receive {:request_started, task_pid}, 500
+
+      Process.exit(task_pid, :kill)
+
+      assert_receive {:anthropix, ^pid, ^ref, {:error, %Anthropix.Agent.Error{}}}, 1_000
+      assert Process.alive?(pid)
+
+      # A round-trip, so "alive" means answering rather than merely not yet
+      # dead, and the failed request is genuinely cleared rather than left
+      # marked busy.
+      assert :sys.get_state(pid).ref == nil
+    end
+
+    test "a request task exiting :normal without a result still fails the round" do
+      # `:normal` is the reason a reason-based check waves through, and the one
+      # a result-based check must not. The task here has sent nothing back —
+      # `stream_task` still holds its pid — so the round is unanswered however
+      # gracefully the task ended, and the subscriber is still owed a terminal
+      # event. Delivered as a message rather than by actually exiting the task
+      # `:normal`, because a Task that returns normally returns a result, which
+      # is the case this is the opposite of.
+      test_pid = self()
+      pid = Mock.client(gated_stream(test_pid)) |> start_session([])
+
+      {:ok, ref} = Session.send(pid, "Write a haiku about the sky.")
+      assert_receive {:request_started, task_pid}, 500
+
+      Kernel.send(pid, {:EXIT, task_pid, :normal})
+
+      assert_receive {:anthropix, ^pid, ^ref, {:error, %Anthropix.Agent.Error{}}}, 1_000
+      assert Process.alive?(pid)
+    end
+
+    test "a successful request emits one terminal event despite the task's exit following it" do
+      # Every successful request delivers `{task.ref, result}`, then
+      # `{:EXIT, task_pid, :normal}`, then the `:DOWN` — the task's exit
+      # always arrives after its result. Those two trailing messages are
+      # bookkeeping, and an EXIT clause that read them as a failed round would
+      # emit a second terminal event for a request that already succeeded.
+      test_pid = self()
+      pid = Mock.client(gated_stream(test_pid)) |> start_session([])
+
+      {:ok, ref} = Session.send(pid, "Write a haiku about the sky.")
+      assert_receive {:request_started, task_pid}, 500
+      task_ref = :sys.get_state(pid).stream_task.ref
+
+      Kernel.send(task_pid, :release)
+
+      # Collected rather than pattern-matched one at a time: the refute below
+      # matches on any ref, deliberately, so nothing from this request may be
+      # left unread to satisfy it for the wrong reason.
+      events = collect_until_terminal(pid, ref)
+      assert {:done, %Result{}} = List.last(events)
+      assert Enum.count(events, &terminal?/1) == 1
+
+      # Repeats the pair the task itself already sent, so the assertion does
+      # not rest on when the originals happened to land.
+      Kernel.send(pid, {:EXIT, task_pid, :normal})
+      Kernel.send(pid, {:DOWN, task_ref, :process, task_pid, :normal})
+
+      # A round-trip through the session: both messages above have been
+      # handled by the time this returns.
+      assert :sys.get_state(pid).ref == nil
+
+      # Any ref, not just this one — a spurious second terminal would be
+      # emitted after `ref` was cleared, and so would carry `nil`.
+      refute_receive {:anthropix, ^pid, _any_ref, _payload}, 200
+      assert Process.alive?(pid)
+    end
+
+    test "a supervisor's :shutdown reaches terminate/2 and kills the tool workers" do
+      # `:shutdown` is an exit signal like any other, so before `trap_exit` it
+      # killed the session outright and its workers outlived it. A session in
+      # a supervision tree, stopped by its supervisor mid tool round, is the
+      # ordinary way that happens.
+      test_pid = self()
+      client = Mock.client(&Mock.stream(&1, {:agent, :weather}))
+      pid = start_session(client, tools: [slow_tool(test_pid)])
+
+      {:ok, _ref} = Session.send(pid, "What is the weather in London?")
+      assert_receive {:worker, worker_pid}, 2_000
+      worker_ref = Process.monitor(worker_pid)
+
+      stop_supervised!(Session)
+
+      assert_receive {:DOWN, ^worker_ref, :process, ^worker_pid, _reason}, 1_000
+    end
+  end
+
   describe "subscriber default" do
     test "without an explicit :subscriber, events reach the process that started the session" do
       # Deliberately bypasses `start_session/2`, which always merges

@@ -25,13 +25,18 @@ defmodule Anthropix.Session do
 
   For every accepted ref, no event follows its `{:done, _}` or `{:error, _}` —
   that much holds unconditionally, by construction: one place clears the ref
-  and emits the terminal event together. Delivery of that terminal event is
-  **not** unconditional today: the request Task is linked, and if it crashes
-  outright rather than returning `{:error, _}` — a malformed SSE frame
-  reaching `Jason.decode!/1` inside `Anthropix.chat/2`'s stream handler, for
-  one reachable example — the session goes down with it before anything
-  reaches the subscriber, and takes its own linked owner down too. Surviving
-  that without exiting is reserved for phase B2.
+  and emits the terminal event together. A request that crashes still gets
+  one: the session traps exits, so a request Task that dies rather than
+  returning `{:error, _}` — a malformed SSE frame reaching `Jason.decode!/1`
+  inside `Anthropix.chat/2`'s stream handler, for one reachable example —
+  becomes a terminal `{:error, _}` for that ref, and neither the session nor
+  its owner goes down with it.
+
+  The session does not outlive its owner. When the owner exits — for any
+  reason, `:normal` included — the session stops and takes its in-flight
+  request and any running tool workers with it. The one exception is a
+  session killed with `:kill`, which is untrappable: its tool workers, which
+  are monitored rather than linked, survive it.
 
   `{:tool_result, _, _, :ok | :error}` carries no payload — enough to render
   "✓ get_weather" without putting tool output in a UI or a log by default.
@@ -55,6 +60,8 @@ defmodule Anthropix.Session do
   """
 
   use GenServer
+
+  require Logger
 
   alias Anthropix.Agent.{Error, Machine, Result}
   alias Anthropix.Session.StreamEvents
@@ -152,6 +159,18 @@ defmodule Anthropix.Session do
 
   @impl true
   def init({client, opts, owner}) do
+    # Trapping exits is what ties the session's life to its owner's, in both
+    # directions. The owner's exit — for any reason, `:normal` included — now
+    # reaches `terminate/2`, which releases the request Task and the tool
+    # workers instead of orphaning them; and a request Task that crashes
+    # outright becomes a terminal `{:error, _}` for its ref rather than taking
+    # the session and the owner down with it.
+    #
+    # `:gen_server` matches the parent's `{:EXIT, Parent, Reason}` in its own
+    # loop and calls `terminate/2` directly, so none of the owner half of that
+    # arrives at `handle_info/2`. The flag is the whole mechanism there.
+    Process.flag(:trap_exit, true)
+
     {session_opts, params} = Keyword.split(opts, @option_keys)
     options = NimbleOptions.validate!(session_opts, @options_schema)
 
@@ -260,6 +279,43 @@ defmodule Anthropix.Session do
     route(state, message)
   end
 
+  # The request Task exited without ever sending a result. `stream_task` still
+  # holding this pid is exactly what "without" means: the result clause above
+  # nils it, so a live match here says nothing came back. The reason is not
+  # consulted — `:normal` included, because a Task that produced no result
+  # still leaves the round unanswered, and the subscriber is owed a terminal
+  # event either way. The round fails; the session does not.
+  #
+  # The failure is built through `Machine.request_failed/2`, the same call the
+  # result clause makes for `{:error, reason}`, so there is one shape of round
+  # failure rather than two.
+  def handle_info({:EXIT, pid, reason}, %{stream_task: %Task{pid: pid}} = state) do
+    terminate_request(state, Machine.request_failed(state.machine, reason))
+  end
+
+  # A `:normal` exit from anything else. Overwhelmingly this is that same
+  # request Task's exit arriving just behind its result — the clause above no
+  # longer matches it, because processing the result nilled `stream_task` —
+  # and it is pure bookkeeping. The catch-all would do the same nothing; this
+  # clause names the common case rather than leaving a reader to infer it, and
+  # keeps the clause below meaning only what it says.
+  def handle_info({:EXIT, _pid, :normal}, state), do: {:noreply, state}
+
+  # Anything else linked to this session dying badly is an internal defect:
+  # the only process it links to without starting is its owner, whose exit
+  # `:gen_server` intercepts before `handle_info/2` is offered it. Log it
+  # rather than let it vanish into the catch-all, but do not take a working
+  # session down over a signal it has no stake in.
+  def handle_info({:EXIT, pid, reason}, state) do
+    Logger.warning(
+      "Anthropix session saw an unexpected linked process exit: #{inspect(reason)}",
+      session: self(),
+      exited: pid
+    )
+
+    {:noreply, state}
+  end
+
   # Anything else is not this session's business, or is bookkeeping for a task
   # whose result has already been processed.
   def handle_info(_message, state), do: {:noreply, state}
@@ -275,17 +331,17 @@ defmodule Anthropix.Session do
   # Exposed for the idempotence test: OTP does not call terminate/2 twice, so
   # the property has to be checked against the function directly.
   #
-  # Full owner-exit cleanup under `trap_exit` is B2's. Short of that, this is
-  # reached from two places: `terminate/2` on session shutdown, and
-  # `terminate_request/2` on every request that reaches a terminal event —
-  # the latter is the one this task added, and, on this branch's trajectory,
-  # the more load-bearing of the two. Either way: the request Task is linked,
-  # but an untrapped linked process ignores a `:normal` exit signal, so it
-  # survives its owner unless killed here; the tool workers are
-  # `spawn_monitor`'d, never linked at all, so nothing kills them implicitly,
-  # ever. `Task.shutdown/2` is safe to call from here because the session is
-  # the task's owner — it started the request — and safe to call on a task
-  # that has already finished, which it does not raise on.
+  # This is reached from two places: `terminate/2` on session shutdown — owner
+  # exits and supervisor shutdowns included, since `init/1` traps exits — and
+  # `terminate_request/2` on every request that reaches a terminal event.
+  #
+  # Either way, neither resource goes on its own. The request Task is linked
+  # but does not trap, so it ignores the session's `:normal` exit and outlives
+  # it unless killed here; the tool workers are `spawn_monitor`'d, never
+  # linked at all, so nothing kills them implicitly, ever. `Task.shutdown/2`
+  # is safe to call from here because the session is the task's owner — it
+  # started the request — and safe to call on a task that has already
+  # finished, which it does not raise on.
   @spec __release__(t()) :: t()
   def __release__(%__MODULE__{} = state) do
     if state.stream_task, do: Task.shutdown(state.stream_task, :brutal_kill)
@@ -294,13 +350,15 @@ defmodule Anthropix.Session do
   end
 
   # `terminate/2` is reached by `GenServer.stop/1`, which drives termination
-  # through a `sys` message rather than an exit signal. It is **not** reached
-  # by a supervisor's `:shutdown`, by an owner crash, or by `:kill` — all of
-  # those are untrapped exit signals, and this session does not trap them. On
-  # those paths the linked stream Task still dies with the session, but the
-  # `spawn_monitor`'d tool workers survive: a session in a supervision tree,
-  # stopped by its supervisor mid tool round, leaves its workers running.
-  # Closing that gap is B2's, under `trap_exit`.
+  # through a `sys` message rather than an exit signal, and — because `init/1`
+  # traps exits — by an owner exit of any reason and by a supervisor's
+  # `:shutdown` as well.
+  #
+  # `:kill` is the one that still does not reach here, and cannot be made to:
+  # it is untrappable by design. A session killed outright leaves its
+  # `spawn_monitor`'d tool workers running, because nothing else kills them
+  # implicitly — the linked stream Task does die with it. Nothing inside this
+  # module can close that last gap.
   @impl true
   def terminate(_reason, state) do
     __release__(state)
