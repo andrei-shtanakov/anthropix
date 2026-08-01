@@ -255,17 +255,14 @@ defmodule Anthropix.Tool.Dispatcher do
     end
   end
 
-  # Defence in depth, and currently unpinnable: both paths into `:draining` —
-  # `cancel/1` and `shutdown/1` — clear the queue themselves, so `fill/1` can
-  # never be reached in this mode with anything left to dispatch. Delete this
-  # clause and the suite stays green, because the `cond` below takes its
-  # `queue == []` branch instead. No test protects it and none can.
+  # Load-bearing. `drain/1` is the third path into `:draining` — unlike
+  # `cancel/1` and `shutdown/1`, it keeps the queue instead of clearing it, so
+  # `fill/1` can be reached in this mode with work still queued.
   #
-  # Keep it anyway. "Nothing further is started" is the promise `cancel/1` makes
-  # to its caller, not an accident of how the queue happens to be emptied; this
-  # clause is where that promise is kept. It becomes load-bearing the moment a
-  # third path into `:draining` appears, or one of the two stops clearing the
-  # queue. It is not dead code.
+  # "Nothing further is started" is the promise the dispatcher makes its
+  # caller once draining, and this clause is where it is kept. Pinned by "a
+  # queued tool never starts even when a slot frees" in dispatcher_test.exs —
+  # delete this clause and that test fails.
   defp fill(%__MODULE__{mode: :draining} = state), do: state
 
   defp fill(%__MODULE__{} = state) do
