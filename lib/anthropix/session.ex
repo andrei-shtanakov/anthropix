@@ -221,15 +221,28 @@ defmodule Anthropix.Session do
   # The dispatcher's own messages, and only those. `Dispatcher.handle/2` guards
   # the same two shapes internally, and B1 relied on that plus a `{:continue,
   # state}` answer for everything else — which meant every foreign message was
-  # absorbed here and silently reported as "handled". Under `trap_exit` that
-  # would swallow `{:EXIT, owner, reason}`.
+  # absorbed here and silently reported as "handled".
   #
   # Repeating `ref` across the two arguments is a match constraint, not a
   # rebind: the message's ref must equal this dispatcher's.
   #
-  # Dispatcher clauses will precede EXIT handling and must remain
-  # ownership-scoped, so that Task 4's `{:EXIT, _, _}` cannot be consumed
-  # here; the owner-exit test added there is what pins it.
+  # This is a message-ownership boundary, not a defence against one particular
+  # message. In particular it is **not** justified by an owner exit: a trapped
+  # parent's exit never reaches `handle_info/2` at all — `:gen_server` matches
+  # `{:EXIT, Parent, Reason}` in its own loop and goes straight to
+  # `terminate/2` — and this session's owner is always its parent, since
+  # `start_link/2` passes the caller. Measured, not assumed.
+  #
+  # The two halves of the scope are not equally strong, and saying so keeps a
+  # future reader from over-trusting either:
+  #
+  #   * the `ref` constraint becomes load-bearing as soon as a two-tuple with
+  #     an effect can arrive mid tool round. A wider clause would hand it to
+  #     the dispatcher, which answers `{:continue, state}`, and the message
+  #     would vanish silently.
+  #   * the `:DOWN` monitor check is defensive only. `Dispatcher.handle/2`
+  #     carries the same `is_map_key(monitors, _)` guard, so removing this one
+  #     changes which of two no-ops runs and nothing else.
   #
   # `{:cancelled, _}` is deliberately unmatched below: it needs `mode:
   # :draining`, which only `Dispatcher.cancel/1`, `drain/1`, and `shutdown/1`

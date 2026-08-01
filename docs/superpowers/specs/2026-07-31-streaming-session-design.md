@@ -532,13 +532,30 @@ verified against the running code:
 
 So the task's exit is not evidence of failure; only its *absence of a result* is.
 
-| Signal | Response |
-| --- | --- |
-| `{:EXIT, owner, _reason}` | Hard cleanup, then stop — for any reason, `:normal` included |
-| `{task.ref, result}` | Process it and mark the task finished |
-| `{:EXIT, task_pid, _}` or `{:DOWN, …}` **after** a result | Bookkeeping only |
-| `{:EXIT, task_pid, reason}` or `{:DOWN, …}` **without** a result | The current round failed: terminal `%Agent.Error{reason: reason}` for this ref, session lives |
-| `{:EXIT, other, reason}` | An internal defect. Do not mask it blindly |
+| Signal | Response | Delivered by |
+| --- | --- | --- |
+| `{:EXIT, owner, _reason}` | Hard cleanup, then stop — for any reason, `:normal` included | **`terminate/2`, not `handle_info/2`** — see below |
+| `{task.ref, result}` | Process it and mark the task finished | `handle_info/2` |
+| `{:EXIT, task_pid, _}` or `{:DOWN, …}` **after** a result | Bookkeeping only | `handle_info/2` |
+| `{:EXIT, task_pid, reason}` or `{:DOWN, …}` **without** a result | The current round failed: terminal `%Agent.Error{reason: reason}` for this ref, session lives | `handle_info/2` |
+| `{:EXIT, other, reason}` | An internal defect. Do not mask it blindly | `handle_info/2` |
+
+**The owner's exit never reaches `handle_info/2`, and no clause should be written for it.**
+Measured on Elixir 1.19.4 / OTP 28 with a standalone probe: `:gen_server`'s own loop matches
+`{'EXIT', Parent, Reason}` and calls `terminate/2` directly, bypassing `handle_info/2`
+entirely. A linked **non-parent**'s exit does reach `handle_info/2` — the two cases differ,
+and only the second is a user message.
+
+This session's owner is always its parent: `start_link/2` is
+`GenServer.start_link(__MODULE__, {client, opts, self()})`, so the pid stored as `owner` is
+exactly the pid `proc_lib` records as parent, and nothing in the module links a non-parent
+owner. So owner-death cleanup is delivered by `Process.flag(:trap_exit, true)` plus the
+existing `terminate/2` → `__release__/1`, and a `handle_info({:EXIT, owner, _}, _)` clause
+would be unreachable code.
+
+The consequence for testing: an owner-exit test pins `trap_exit` and `terminate/2` — it fails
+loudly if the flag is removed — but it cannot pin anything about `handle_info/2` clause
+scoping, because no message reaches them on that path.
 
 The terminal state admits no second event whatever order the cleanup messages arrive in.
 

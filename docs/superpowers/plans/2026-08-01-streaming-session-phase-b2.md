@@ -25,16 +25,23 @@ These come from phase A and from B1's final review. They are not suggestions; ea
 `Dispatcher.fill/1`'s `%{mode: :draining}` clause (`dispatcher.ex:252`) is currently redundant by construction: both paths into `:draining` clear the queue themselves, so no test can pin it. Phase A recorded exactly when that changes — "if a third path into `:draining` appears, or one of the two stops clearing the queue". B2 adds that third path. **Task 1 writes the RED test first**, and no task may wire `Session` to `Dispatcher.cancel/1` until it passes.
 
 **C2 — the dispatcher's entry must be scoped to messages it owns. What matters is disjoint message domains, not clause order.**
-B1's `handle_info(message, %{dispatcher: %Dispatcher{}})` (`session.ex:242`) matches *any* message once a dispatcher is live. It is harmless in B1 only because `stream_task` and `dispatcher` are mutually exclusive. B2 breaks that: under `trap_exit`, `{:EXIT, owner, reason}` can arrive mid tool round, and the loose clause would hand it to the dispatcher, which answers `{:continue, state}` unchanged — **silently swallowing the owner's death.**
+B1's `handle_info(message, %{dispatcher: %Dispatcher{}})` (`session.ex:242`) matches *any* message once a dispatcher is live. It is harmless in B1 only because `stream_task` and `dispatcher` are mutually exclusive.
 
 The domains, and they do not overlap:
 
 - the dispatcher receives only messages carrying **its own** `ref`;
 - a `:DOWN` reaches it only for a `monitor_ref` in **its own** `monitors`;
-- `{:EXIT, _, _}` belongs to no dispatcher and passes below;
+- everything else passes below;
 - the final catch-all changes nothing.
 
-**The `{:EXIT, _, _}` clauses therefore sit *below* the dispatcher clauses.** This is deliberate and is what makes the narrowing load-bearing: restoring B1's loose clause then swallows the owner exit and the owner-lifetime test fails. Placing `{:EXIT, _, _}` above instead would make clause order alone rescue the code — verified in pre-flight, the suite stays green with the narrowing reverted — leaving C2 permanently unpinned. Correctness that rests on an incidental line ordering is worse than correctness that rests on a scoped match.
+> **CORRECTED 2026-08-01, by measurement.** This plan originally justified C2 by the owner's exit: that under `trap_exit`, `{:EXIT, owner, reason}` would arrive mid tool round and the loose clause would swallow it. **That is false, and no test can be built on it.** `:gen_server` matches `{'EXIT', Parent, Reason}` in its own loop and calls `terminate/2` directly, never reaching `handle_info/2`; and this session's owner is always its parent, because `start_link/2` passes the caller. Verified with a standalone 30-line probe, independent of this codebase: a parent's exit is invisible to `handle_info/2`, while a linked non-parent's exit is not. Measured again inside the session: with `trap_exit` on, an owner-exit test passes under the full revert to B1's loose clause **and** under both partial mutations.
+>
+> The narrowing stays. What was wrong was the justification, not the boundary: `Session` should not hand `Dispatcher` foreign messages merely because `Dispatcher` happens to answer `{:continue, state}` tolerantly today. But C2 is now **two claims of different strength**, and they must not be conflated:
+>
+> 1. **The `ref` constraint is a real gate, and it lands in Task 6.** It becomes load-bearing the moment a two-tuple with an observable effect can arrive mid tool round. `{:deadline, ref}` is exactly that. Task 6 must carry a RED test — a deadline firing during a live tool round is handled by `Session` — and must then mutate the `ref`-scoped clause back to a wide two-tuple clause and show the deadline being swallowed by the dispatcher, with the test failing. Measured in advance: this construction works.
+> 2. **The `:DOWN` membership guard is a defensive routing constraint only, confirmed by inspection and not by any mutation gate.** `Dispatcher.handle/2` carries the same `is_map_key(monitors, _)` guard itself, so removing the session's copy changes which of two identical no-ops runs. **Do not claim the deadline test covers it.** It does not, and nothing currently planned will.
+
+**The `{:EXIT, _, _}` clauses sit *below* the dispatcher clauses.** Pre-flight verified that placing them above lets clause order alone rescue the code, so the narrowing would be unpinnable by construction. Ownership-scoped matching is what makes the ordering irrelevant, which is the point: correctness resting on an incidental line ordering is worse than correctness resting on a scoped match.
 
 **C3 — every terminal transition passes through one idempotent release path.**
 B1's `terminate_request/2` (`session.ex:379`) nils `stream_task` and `dispatcher` without releasing them. Harmless in B1, where a terminal only follows a settled round. In B2 the deadline and `cancel/2` can terminate a *live* round, and nilling a live `%Task{}` or a live dispatcher leaks it. Task 3 makes the shape
@@ -453,13 +460,20 @@ git commit -m "route every terminal through the release path"
 
 The spec's signal table is the contract:
 
-| Signal | Response |
-| --- | --- |
-| `{:EXIT, owner, _reason}` | Hard cleanup, then stop — **for any reason, `:normal` included** |
-| `{task.ref, result}` | Process it; mark the task finished |
-| `{:EXIT, task_pid, _}` or `{:DOWN, …}` **after** a result | Bookkeeping only |
-| `{:EXIT, task_pid, reason}` **without** a result | The round failed: terminal `%Error{reason: reason}`, session lives |
-| `{:EXIT, other, reason}` | An internal defect. **Do not mask it blindly** |
+| Signal | Response | Delivered by |
+| --- | --- | --- |
+| `{:EXIT, owner, _reason}` | Hard cleanup, then stop — **for any reason, `:normal` included** | **`terminate/2`. NOT a `handle_info/2` clause** |
+| `{task.ref, result}` | Process it; mark the task finished | `handle_info/2` |
+| `{:EXIT, task_pid, _}` or `{:DOWN, …}` **after** a result | Bookkeeping only | `handle_info/2` |
+| `{:EXIT, task_pid, reason}` **without** a result | The round failed: terminal `%Error{reason: reason}`, session lives | `handle_info/2` |
+| `{:EXIT, other, reason}` | An internal defect. **Do not mask it blindly** | `handle_info/2` |
+
+> **DO NOT WRITE A `handle_info({:EXIT, owner, _}, _)` CLAUSE. It is unreachable.**
+> Measured, twice, before this task was expanded: `:gen_server` matches `{'EXIT', Parent, Reason}` in its own loop and calls `terminate/2` directly, never offering it to `handle_info/2`; and this session's `owner` is always its parent, because `start_link/2` passes the caller. A standalone probe confirms the distinction — a *parent's* exit is invisible to `handle_info/2`, a linked *non-parent's* exit is not.
+>
+> **Owner-death cleanup is therefore delivered by `Process.flag(:trap_exit, true)` plus the existing `terminate/2` → `__release__/1`, and by nothing else.** Verified directly: with `trap_exit` alone and no EXIT clauses at all, an owner-exit test passes in full — session dead, workers dead. With the EXIT clauses but no `trap_exit`, it fails with orphaned workers. **The flag is the whole mechanism.** If a defensive clause is written anyway, it must be commented as unreachable rather than as the thing that does the work, and it cannot be test-gated.
+>
+> **This task therefore does NOT carry C2's gate.** See the corrected C2 above: it moves to Task 6, where a `{:deadline, ref}` two-tuple gives the `ref` constraint something observable to protect. Do not attempt a routing mutation here and do not report one as passing — under `trap_exit`, an owner-exit test stays green under the full revert *and* both partial mutations, so a green result here would mean nothing.
 
 - [ ] **Step 1: Write the failing tests** — one per row, plus:
   - owner exits `:normal` during an SSE request → the stream task is dead afterwards **and the session has stopped** (B1's measured behaviour was that both survived; this is the row that changes)
@@ -474,36 +488,19 @@ The spec's signal table is the contract:
 
 **Place the new `{:EXIT, _, _}` clauses BELOW the dispatcher clauses**, per C2. It is safe because Task 2 scoped the dispatcher clauses to their own `ref` and their own `monitors`, and neither can match a 3-tuple — pre-flight verified this by enumeration and by running it.
 
-- [ ] **Step 4: This task carries C2's permanent gate — two mutations, separately**
+- [ ] **Step 4: This task's mutation is `trap_exit` itself**
 
-"The owner dies during a tool round → the session stops and its workers die" is the test that pins Task 2's narrowing. Weaken each half of the scope and confirm the test breaks:
+C2's routing gate is **not** here — it moved to Task 6, for the reason recorded above. What this task can and must pin is the mechanism that actually delivers owner cleanup.
 
-1. Drop the `%Dispatcher{ref: ref}` constraint from the first clause, so it matches any 2-tuple.
-2. Drop the `is_map_key(monitors, monitor_ref)` guard from the second clause, so it matches any `:DOWN`.
+Remove `Process.flag(:trap_exit, true)` from `init/1`, keeping everything else. **The owner-exit test must FAIL**, with the tool workers orphaned — measured in advance, the failure is the worker's `:DOWN` never arriving. Restore and confirm green.
 
-**Both must fail a lifecycle or routing test.** A mutation that leaves the suite green means that half of the scope is not pinned, and C2 is not discharged — stop and report rather than proceeding.
+Say plainly in the test's own comment what it pins — `trap_exit` and `terminate/2` cleanup — and, just as plainly, that it does **not** pin anything about `handle_info/2` clause scoping, because no message reaches those clauses on this path. Without that sentence the next reader will draw exactly the wrong conclusion, since this test looks like the owner-exit test C2 was originally supposed to rest on.
 
-Report both verbatim, restoring between them.
+- [ ] **Step 4a: Fix the flake `trap_exit` introduces in an existing test**
 
-> **Read this before building those mutations — measured on the tree at `a099d73`, not predicted.**
-> The controller reproduced both mutations on a probe stand during Task 2, and **a `{:EXIT, _, _}` message detects neither of them.** A 3-tuple cannot match `{ref, _payload}` whether or not the `ref` constraint is present, and it is not a `:DOWN`. So the owner-exit test — the very test named above as the thing that pins the narrowing — will stay **green** under both mutations as literally written, and the "stop and report" rule would fire on a false alarm.
->
-> What actually discriminates, measured:
-> - mutation 1 is visible only to a foreign **2-tuple** (`{:probe, self()}` was used);
-> - mutation 2 is visible only to a foreign **`:DOWN`** for a monitor the dispatcher does not hold;
-> - each is invisible to the other's probe, which is the positive result: the two constraints are independent.
->
-> The mutation that the owner-exit test *does* catch is a **full revert to B1's loose clause** — `handle_info(message, %{dispatcher: %Dispatcher{}})`, matching everything including 3-tuples. That one swallows `{:EXIT, owner, _}` and is the C2 gate proper.
->
-> **Open question for this task's just-in-time expansion, to be answered before the RED tests are written:** whether mutations 1 and 2 can be pinned by *committed* tests at all once `trap_exit` exists, or whether only the full-revert mutation can be. As of Task 2 no committed test could distinguish loose from narrow routing, because `Dispatcher.handle/2` answers `{:continue, state}` unchanged for anything it does not recognise. Decide this explicitly — do not discover it mid-implementation, and do not weaken the constraint if the answer is "only the full revert". Record the answer either way.
+Turning the flag on makes `session_test.exs`'s "without an explicit `:subscriber`…" test flaky: **4 failures in 20 seeded full-suite runs, against 0 in 20 on the pristine tree.** Measured; the cause is `trap_exit` alone, not the EXIT clauses. Its `on_exit` does `if Process.alive?(pid), do: GenServer.stop(pid)`, and trapping routes the session's death through `terminate/2` → `__release__/1`, which widens the window where the process is alive-but-dying — so `Process.alive?` says `true` and `GenServer.stop` then exits with `no process`.
 
-- [ ] **Step 5a: Convert Task 2's forward reference to the present tense**
-
-Task 2 shipped this comment above the dispatcher clauses, deliberately marked as a forward reference because neither the EXIT handling nor the test it names existed yet:
-
-> Dispatcher clauses will precede EXIT handling and must remain ownership-scoped, so that Task 4's `{:EXIT, _, _}` cannot be consumed here; the owner-exit test added there is what pins it.
-
-This task makes both halves true. Rewrite it in the present tense **and drop the mention of "Task 4"** — a production comment should describe the tree or a named near-term transition, not carry the numbering of an implementation plan that will outlive its usefulness. The routing contract itself stays.
+This touches an existing test, which the branch forbids and the controller cannot authorise. **BLOCKED PENDING THE HUMAN PARTNER'S RULING** — raised, not yet answered. The shape being proposed is confined to the teardown: make `on_exit` tolerate the process dying under it, or stop the session inside the test body, with **not one assertion touched** — the test is about the `:subscriber` default, not about lifetime. Do not begin Task 4 without the ruling, because `trap_exit` is what introduces the flake and the two land together. Once ruled: 20 seeded full-suite runs afterwards, and anything above 0 failures means the fix is wrong.
 
 - [ ] **Step 5: Verify the supervisor path**
 
@@ -535,6 +532,14 @@ Cancel uses `Dispatcher.cancel/1`, which clears the queue. Task 1's `drain/1` is
 - [ ] Decide here whether the skipped tool uses surface anywhere. Task 1 deliberately shipped `drain/1` without a `skipped/1`, because `Agent.Error` has no field for them and extending it would touch the synchronous path. If they should surface, this is the task that knows where; if not, say so and leave the queue unread.
 - [ ] A timer that has already fired cannot be unfired: the race is settled by state, and the first terminal transition processed wins. Test a timer firing after `{:done, _}` and assert no second terminal event.
 - [ ] Mutation: remove the timer cancellation on the terminal path → the late-timer test must fail.
+
+#### This task carries C2's real gate — the half that can be gated
+
+C2's `ref` constraint has been unpinnable since Task 2, and the reason Task 4 was expected to pin it turned out to be false (see the corrected C2 above: a parent's exit never reaches `handle_info/2`). `{:deadline, ref}` is the first two-tuple with an observable effect that arrives while a dispatcher is live, which is exactly what makes the constraint measurable. Measured in advance on a scratch instrument — this construction works, it is not a guess.
+
+- [ ] **RED first:** a deadline firing **during a live tool round** is handled by `Session`. Hold a tool round open with a gated tool, let the deadline fire, and assert the session acts on it — the dispatcher drains and the terminal `{:error, %Error{reason: :timeout}}` follows. Not a deadline on an idle session, and not one during a stream round: it must land while `state.dispatcher` is non-nil, or it measures nothing.
+- [ ] **Then the mutation:** widen the `ref`-scoped clause back to a bare two-tuple clause — `%{dispatcher: %Dispatcher{ref: ref}}` becomes `%{dispatcher: %Dispatcher{}}`. The deadline is then handed to `Dispatcher.handle/2`, which answers `{:continue, state}` and swallows it. **The test above must FAIL.** Record it verbatim.
+- [ ] **Do not claim this gates the `:DOWN` membership guard.** It does not. That half stays defensive, justified by inspection, and `Dispatcher.handle/2` enforces the same guard itself — the session's copy is a second line of the same defence, not an independent one. Say so plainly in whatever comment or report mentions it.
 
 ---
 
