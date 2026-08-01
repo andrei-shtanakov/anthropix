@@ -238,17 +238,14 @@ defmodule Anthropix.Tool.DispatcherTest do
       # from `active` — and leaves the state untouched.
       assert {:continue, ^state} = Dispatcher.handle(state, {ref, {:tool_timeout, pid}})
 
-      # The stale :DOWN is a lookup miss too. Its state is not pinned against
-      # the original: handle_down/4 always clears the now-dead monitor_ref
-      # from `monitors` as routine bookkeeping, so that map legitimately
-      # changes. What must not change is `active` and the already-recorded
-      # result — the entry itself is not resurrected or reprocessed.
-      assert {:continue, after_down} =
+      # The stale :DOWN is a lookup miss too, and it never reaches
+      # handle_down/4 at all: the outcome above already ran through drop/2,
+      # which removed monitor_ref from `monitors`, so handle/2's
+      # is_map_key(monitors, monitor_ref) guard rejects this message before
+      # dispatching on it. It falls to the catch-all, and the state comes
+      # back whole and unchanged.
+      assert {:continue, ^state} =
                Dispatcher.handle(state, {:DOWN, monitor_ref, :process, pid, :normal})
-
-      assert after_down.active == state.active
-      assert after_down.results == state.results
-      refute Map.has_key?(after_down.monitors, monitor_ref)
     end
 
     test "a message for an entry that has already settled is ignored" do

@@ -839,17 +839,14 @@ Append to `test/anthropix/tool/dispatcher_test.exs`:
       # from `active` — and leaves the state untouched.
       assert {:continue, ^state} = Dispatcher.handle(state, {ref, {:tool_timeout, pid}})
 
-      # The stale :DOWN is a lookup miss too. Its state is not pinned against
-      # the original: handle_down/4 always clears the now-dead monitor_ref
-      # from `monitors` as routine bookkeeping, so that map legitimately
-      # changes. What must not change is `active` and the already-recorded
-      # result — the entry itself is not resurrected or reprocessed.
-      assert {:continue, after_down} =
+      # The stale :DOWN is a lookup miss too, and it never reaches
+      # handle_down/4 at all: the outcome above already ran through drop/2,
+      # which removed monitor_ref from `monitors`, so handle/2's
+      # is_map_key(monitors, monitor_ref) guard rejects this message before
+      # dispatching on it. It falls to the catch-all, and the state comes
+      # back whole and unchanged.
+      assert {:continue, ^state} =
                Dispatcher.handle(state, {:DOWN, monitor_ref, :process, pid, :normal})
-
-      assert after_down.active == state.active
-      assert after_down.results == state.results
-      refute Map.has_key?(after_down.monitors, monitor_ref)
     end
 
     test "a message for an entry that has already settled is ignored" do
@@ -885,12 +882,59 @@ Append to `test/anthropix/tool/dispatcher_test.exs`:
       assert {:continue, ^state} = Dispatcher.handle(state, {ref, {pid, {:outcome, outcome}}})
     end
 
+    test "a window of zero or less raises rather than deadlocking" do
+      # With no window, nothing is dispatched and the queue stays put: the
+      # verdict would be {:continue, _} for a batch no message will ever arrive
+      # for. Stage one raised ArgumentError on the same input; a silent deadlock
+      # would be the regression.
+      tools = [tool("t", fn _ -> {:ok, "v"} end)]
+      uses = [tool_use("toolu_1", "t")]
+
+      assert_raise ArgumentError, ~r/max_concurrency must be a positive integer/, fn ->
+        Dispatcher.start(uses, tools, 0)
+      end
+
+      assert_raise ArgumentError, fn -> Dispatcher.start(uses, tools, -1) end
+      assert_raise ArgumentError, fn -> Dispatcher.start(uses, tools, nil) end
+    end
+
     test "no stacktrace reaches the content" do
       tools = [tool("boom", fn _ -> raise "kaboom" end)]
 
       assert [result] = drain(Dispatcher.start([tool_use("toolu_1", "boom")], tools, 1))
       refute result["content"] =~ "dispatcher.ex"
       refute result["content"] =~ "kaboom"
+    end
+  end
+
+  describe "message hygiene" do
+    test "an outcome that beats an already-fired timer takes the timeout message back" do
+      # The microsecond-wide race, replayed deterministically: a 10ms deadline
+      # and a 40ms reply, with nothing draining the mailbox in between. By the
+      # time the driver looks, both messages are queued — and handling the
+      # outcome completes the batch, so the driver never receives again.
+      #
+      # Process.cancel_timer/1 returns false here, and without the flush that
+      # follows it the {ref, {:tool_timeout, pid}} stays in the caller's process
+      # forever: ref is unique to this dispatcher, so nothing can ever match it.
+      tools = [tool("late", fn _ -> Process.sleep(40) && {:ok, "late"} end, timeout: 10)]
+
+      {:continue, state} = Dispatcher.start([tool_use("toolu_1", "late")], tools, 1)
+      ref = state.ref
+      [pid] = Map.keys(state.active)
+
+      # Long enough for both, and read without draining either: consuming the
+      # timeout here would be the one thing the dispatcher must do itself.
+      Process.sleep(80)
+      {:messages, queued} = Process.info(self(), :messages)
+      assert {ref, {:tool_timeout, pid}} in queued, "the deadline must fire first"
+
+      assert_receive {^ref, {^pid, {:outcome, _outcome}}} = message, 500
+      assert {:complete, [result]} = Dispatcher.handle(state, message)
+      assert result["content"] == "late"
+
+      refute_received {^ref, {:tool_timeout, ^pid}}
+      refute_received {:DOWN, _monitor_ref, :process, ^pid, _reason}
     end
   end
 ```
@@ -1265,7 +1309,7 @@ end
 - [ ] **Step 5: Run the tests and watch them pass**
 
 Run: `mix test test/anthropix/tool/dispatcher_test.exs`
-Expected: PASS, 14 tests (6 moved + 8 new).
+Expected: PASS, 18 tests (6 moved + 12 new).
 
 - [ ] **Step 6: Verify the whole suite and a clean build**
 
@@ -1493,7 +1537,7 @@ Append to `test/anthropix/tool/dispatcher_test.exs`:
 - [ ] **Step 2: Run the tests and watch them fail**
 
 Run: `mix test test/anthropix/tool/dispatcher_test.exs`
-Expected: the ten new tests FAIL with `function Anthropix.Tool.Dispatcher.cancel/1 is undefined` and the same for `shutdown/1`. The fourteen from task 4 keep passing.
+Expected: the ten new tests FAIL with `function Anthropix.Tool.Dispatcher.cancel/1 is undefined` and the same for `shutdown/1`. The eighteen from task 4 keep passing.
 
 - [ ] **Step 3: GREEN — add the two functions**
 
@@ -1547,7 +1591,7 @@ is watching someone who is gone.
 - [ ] **Step 4: Run the tests and watch them pass**
 
 Run: `mix test test/anthropix/tool/dispatcher_test.exs`
-Expected: PASS, 24 tests.
+Expected: PASS, 28 tests.
 
 - [ ] **Step 5: Verify the whole suite and a clean build**
 
@@ -1659,7 +1703,7 @@ defmodule Anthropix.Tool.Executor do
 end
 ```
 
-The `max_concurrency: 0` item deferred from stage one stays open, and the plan was wrong about it. Neither form closes it: `0 || default` is `0` because only `nil` and `false` are falsy in Elixir, and `Keyword.get(opts, :key, default)` also returns `0` for a present zero. The two forms differ only on an explicit `nil`, which is the case `Loop` actually exercises. Closing that item needs a guard on `start/3`, not a different accessor — and it is unreachable through the façade, whose schema validates `{:or, [:pos_integer, {:in, [nil]}]}`.
+The `max_concurrency: 0` item deferred from stage one is now closed, by the guard on `start/3` (`dispatcher.ex:45-46`, raising clause at `:67-70`; test at `dispatcher_test.exs:287-301`, covering `0`, `-1` and `nil`). Neither `0 || default` nor `Keyword.get(opts, :key, default)` would have closed it: `0 || default` is `0` because only `nil` and `false` are falsy in Elixir, and `Keyword.get/3` also returns `0` for a present zero — the two forms differ only on an explicit `nil`, which is the case `Loop` actually exercises. Before the guard, `max_concurrency: 0` reached `start/3` and deadlocked silently: nothing was dispatched, the queue stayed non-empty, and a blocking driver's `receive` waited forever for a message nothing would ever send. Now it raises `ArgumentError` instead — an immediate, diagnosable failure in place of a silent hang, and the better of the two. It remains unreachable through the façade, whose schema validates `{:or, [:pos_integer, {:in, [nil]}]}`.
 
 - [ ] **Step 2: RED — pin that `run/3` leaves the caller's mailbox alone**
 
@@ -1819,7 +1863,7 @@ Expected: 0 failures; all exit 0; no doc warnings; the two new files format clea
 
 ## Final verification
 
-- [ ] `mix test` — 0 failures, 133 tests: 103 existing, +2 streaming usage (task 1), +14 machine (task 2), +8 dispatcher (task 4), +6 cancellation (task 5). Tasks 3 and 6 add none — they are rewrites gated by existing tests. The dispatcher's file holds 20, but 6 of those moved out of `executor_test.exs` rather than being new.
+- [ ] `mix test` — 0 failures, 143 tests: 103 existing, +2 streaming usage (task 1), +14 machine (task 2), +12 dispatcher (task 4), +10 cancellation (task 5), +2 mailbox isolation (task 6). Task 3 adds none — it is a rewrite gated by existing tests. The dispatcher's file holds 28, but 6 of those moved out of `executor_test.exs` rather than being new.
 - [ ] `mix compile --force --warnings-as-errors` — exit 0
 - [ ] `mix docs` — exit 0, zero warnings
 - [ ] `mix format --check-formatted` on the two new files — clean
