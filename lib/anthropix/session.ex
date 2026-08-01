@@ -133,11 +133,12 @@ defmodule Anthropix.Session do
   `message` is either a string, which becomes a user turn, or a list of content
   blocks for a turn that carries more than text.
 
-  Continuity across requests is partial: `Machine.tools_done/2` folds each
-  completed tool round — the assistant's `tool_use` turn and its
-  `tool_result` turn — into history, so the next `send/3` on the same
-  session builds on what was asked, plus any completed tool round, but not
-  on the model's final answer to the request as a whole.
+  Continuity across requests is full: `terminate_request/2` commits the
+  outcome of every request — `Machine.tools_done/2` folds each completed tool
+  round in along the way, and the terminal outcome itself folds in on top, the
+  model's final answer on `{:done, _}` or nothing more than the completed
+  rounds already folded in on `{:error, _}`. Either way the next `send/3` on
+  the same session builds on everything the last one committed.
   """
   @spec send(GenServer.server(), String.t() | [map()], keyword()) ::
           {:ok, reference()} | {:error, :busy}
@@ -330,15 +331,32 @@ defmodule Anthropix.Session do
 
   # One place decides that a request is over, so "exactly one terminal event"
   # is a property of the code rather than a rule every branch has to remember.
+  #
+  # It is also the one place that decides what the next request builds on:
+  # the machine left behind here is rebuilt from the committed history, not
+  # the finished one. On `{:done, result}` that history is `result.messages`
+  # — the committed rounds plus the model's final answer. On `{:error, error}`
+  # it is `Machine.history(state.machine)`, which by construction holds
+  # completed rounds only: a round in flight is never folded into
+  # `state.messages`, so history always ends on a user turn, never on an
+  # assistant turn left waiting for a response that never came.
   defp terminate_request(state, outcome) do
-    payload =
+    {payload, history} =
       case outcome do
-        {:done, %Result{} = result} -> {:done, result}
-        {:error, %Error{} = error} -> {:error, error}
+        {:done, %Result{} = result} -> {{:done, result}, result.messages}
+        {:error, %Error{} = error} -> {{:error, error}, Machine.history(state.machine)}
       end
 
     emit(state, payload)
-    {:noreply, %{state | ref: nil, stream_task: nil, dispatcher: nil}}
+
+    {:noreply,
+     %{
+       state
+       | ref: nil,
+         stream_task: nil,
+         dispatcher: nil,
+         machine: Machine.init(history, state.machine.params, state.machine_opts)
+     }}
   end
 
   defp emit(%{subscriber: subscriber, ref: ref}, payload) do

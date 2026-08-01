@@ -113,42 +113,97 @@ defmodule Anthropix.SessionTest do
       assert {:ok, _new_ref} = Session.send(pid, "Try again.")
     end
 
-    test "a second request carries the first request's input, not its outcome" do
-      # Pinning today's behaviour, not Task 5's target behaviour: `terminate_
-      # request/2` keeps `state.machine`, but `Machine.finish/2` never writes
-      # the final assistant turn back into the machine's own messages — only
-      # into the `Result` it returns. So the history the next `send/3` builds
-      # from is the previous request's original input, and two user turns end
-      # up back to back with no assistant turn between them. When Task 5 folds
-      # the answer back into history, this test's assertion is what should
-      # change — deliberately, not as a surprise.
+    test "a second request carries the first request's committed history, including its outcome" do
+      # Supersedes the Task 3 pin ("a second request carries the first
+      # request's input, not its outcome"): `terminate_request/2` now rebuilds
+      # the machine from the committed history at the terminal point —
+      # `result.messages` on `{:done, _}` — so the model's final answer to
+      # the first request is part of what the second request sends, and the
+      # two user turns no longer end up back to back with no assistant turn
+      # between them.
       test_pid = self()
 
       plug = fn conn ->
         opts = Plug.Parsers.init(parsers: [:json], json_decoder: Jason)
         conn = Plug.Parsers.call(conn, opts)
-        send(test_pid, {:request_messages, conn.body_params["messages"]})
+        send(test_pid, {:request, conn.body_params})
         Mock.stream(conn, :messages)
       end
 
       pid = Mock.client(plug) |> start_session([])
 
       {:ok, ref1} = Session.send(pid, "First question.")
-      assert_receive {:request_messages, first_request_messages}, 500
+      assert_receive {:request, first_request}, 500
       assert_receive {:anthropix, ^pid, ^ref1, {:done, %Result{}}}, 1_000
 
       {:ok, ref2} = Session.send(pid, "Second question.")
-      assert_receive {:request_messages, second_request_messages}, 500
+      assert_receive {:request, second_request}, 500
       assert_receive {:anthropix, ^pid, ^ref2, {:done, %Result{}}}, 1_000
 
-      assert first_request_messages == [
+      assert first_request["messages"] == [
                %{"role" => "user", "content" => "First question."}
              ]
 
-      assert second_request_messages == [
-               %{"role" => "user", "content" => "First question."},
-               %{"role" => "user", "content" => "Second question."}
-             ]
+      # The rebuilt machine carries the same request shape as the first one —
+      # same model, same params — not just the same history.
+      assert second_request["model"] == first_request["model"]
+
+      assert [first_turn, assistant_turn, second_turn] = second_request["messages"]
+      assert first_turn == %{"role" => "user", "content" => "First question."}
+      assert assistant_turn["role"] == "assistant"
+      assert second_turn == %{"role" => "user", "content" => "Second question."}
+    end
+  end
+
+  describe "sequential requests" do
+    test "a failed request commits its completed rounds and nothing more" do
+      # The history a session keeps after a failure must still be valid to
+      # continue from: it ends on a user turn, never on an assistant turn
+      # left waiting for a response that never came. Constructed so the
+      # failure lands after one completed tool round, so there is something
+      # non-trivial to commit — an empty history ending on "nothing" would
+      # pass this test for the wrong reason.
+      test_pid = self()
+
+      plug = fn conn ->
+        opts = Plug.Parsers.init(parsers: [:json], json_decoder: Jason)
+        conn = Plug.Parsers.call(conn, opts)
+        turns = length(conn.body_params["messages"])
+        send(test_pid, {:request, turns, conn.body_params["messages"]})
+
+        case turns do
+          # Round 1: the model calls the tool.
+          1 -> Mock.stream(conn, :messages_tools)
+          # Round 2, built on the completed tool round: fails outright.
+          3 -> Mock.respond(conn, 500)
+        end
+      end
+
+      pid = Mock.client(plug) |> start_session(tools: [weather_tool(test_pid)])
+
+      {:ok, ref1} = Session.send(pid, "What is the weather in London?")
+      assert_receive {:request, 1, _}, 500
+      assert_receive {:tool_ran, _}, 1_000
+      assert_receive {:request, 3, round_2_messages}, 500
+
+      assert_receive {:anthropix, ^pid, ^ref1, {:error, %Anthropix.Agent.Error{} = error}}, 1_000
+
+      # The completed tool round — the assistant's tool_use turn and its
+      # tool_result turn — is committed. The failed round 2 contributes
+      # nothing: there is no trailing assistant turn awaiting an answer.
+      error_roles = Enum.map(error.messages, &(&1[:role] || &1["role"]))
+      assert error_roles == ["user", "assistant", "user"]
+      assert List.last(error_roles) == "user"
+
+      # The session survives a failed request and accepts a new one.
+      assert {:ok, _ref2} = Session.send(pid, "And again.")
+      assert_receive {:request, 4, third_request_messages}, 500
+
+      # The next request carries the committed round plus the new question —
+      # the same three completed-round messages round 2 was built on, with
+      # nothing from the failed round 2 mixed in, plus the new user turn.
+      assert Enum.take(third_request_messages, 3) == round_2_messages
+      assert List.last(third_request_messages) == %{"role" => "user", "content" => "And again."}
     end
   end
 
