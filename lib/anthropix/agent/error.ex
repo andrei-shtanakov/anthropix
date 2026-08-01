@@ -5,7 +5,7 @@ defmodule Anthropix.Agent.Error do
   Every error carries the work done so far: a loop that spent nine API calls
   does not throw that away because the tenth failed.
 
-  `reason` distinguishes the classes. `:max_iterations` and
+  `reason` distinguishes the classes. `:max_iterations`, `:timeout` and
   `:inconsistent_response` are loop failures; anything else is the underlying
   error, most often an `Anthropix.APIError`, passed through undisguised.
   """
@@ -14,7 +14,12 @@ defmodule Anthropix.Agent.Error do
 
   @typedoc "Agent error"
   @type t() :: %__MODULE__{
-          reason: :max_iterations | :inconsistent_response | Anthropix.APIError.t() | term(),
+          reason:
+            :max_iterations
+            | :inconsistent_response
+            | :timeout
+            | Anthropix.APIError.t()
+            | term(),
           iterations: non_neg_integer(),
           messages: [map()],
           usage: map(),
@@ -27,6 +32,9 @@ defmodule Anthropix.Agent.Error do
 
   def message(%__MODULE__{reason: :inconsistent_response}),
     do: "the API returned a response the agent loop cannot act on"
+
+  def message(%__MODULE__{reason: :timeout, iterations: iterations}),
+    do: "the agent loop stopped when its deadline passed after #{iterations} iterations"
 
   def message(%__MODULE__{reason: reason}),
     do: "the agent loop failed: #{inspect(reason)}"

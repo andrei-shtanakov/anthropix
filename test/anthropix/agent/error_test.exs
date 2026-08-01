@@ -27,5 +27,12 @@ defmodule Anthropix.Agent.ErrorTest do
       assert String.starts_with?(message, "the agent loop failed:")
       assert String.contains?(message, "Anthropix.APIError")
     end
+
+    test "a timeout reads as a deadline, not as a generic failure" do
+      error = %Error{reason: :timeout, iterations: 3}
+
+      assert Exception.message(error) ==
+               "the agent loop stopped when its deadline passed after 3 iterations"
+    end
   end
 end
