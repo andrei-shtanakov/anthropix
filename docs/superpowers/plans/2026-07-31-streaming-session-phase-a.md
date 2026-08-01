@@ -923,7 +923,7 @@ defmodule Anthropix.Tool.Dispatcher do
   `active` is keyed by the worker's pid: the parent has it from `spawn_monitor`,
   the worker has it as `self()`, and `:DOWN` carries it too — so all three
   message kinds look up the same way with no handshake to arrange.
-  """
+
   Every message this dispatcher sends itself is wrapped `{ref, payload}`, so a
   driver can claim its traffic and nothing else. `handle/2` unwraps the envelope
   before dispatching on the payload.
@@ -1202,6 +1202,8 @@ git commit -m "extract tool execution into a non-blocking dispatcher"
 - Produces: `Dispatcher.cancel/1`, `Dispatcher.shutdown/1`
 
 `cancel/1` is graceful: the queue is discarded, nothing new starts, already-running tools finish or hit their own deadline, and their results are not passed on. `shutdown/1` is hard: timers cancelled, workers killed.
+
+**Before you add anything to the `{ref, payload}` namespace, note that `handle_payload/2` has no catch-all.** The public `handle/2` catch-all no longer covers payloads inside the envelope, so an unrecognised payload raises `FunctionClauseError` in the driver's process rather than being ignored. That is unreachable while only two payload shapes exist, but this task is where a third could arrive. If you add one, either give `handle_payload/2` a trailing clause or be certain every payload you send has a matching one.
 
 Nothing drives this yet — `Session` arrives in phase B. It is built and tested now because it is the reason `async_stream` was replaced, and because a dispatcher without it is not the dispatcher the design calls for.
 
