@@ -339,4 +339,49 @@ defmodule Anthropix.Tool.ExecutorTest do
       end
     end
   end
+
+  describe "run/3 mailbox isolation" do
+    test "leaves unrelated messages in the caller's mailbox" do
+      tools = [
+        Anthropix.Tool.new!(
+          name: "ok",
+          description: "test tool",
+          input_schema: %{"type" => "object"},
+          function: fn _ -> {:ok, "v"} end
+        )
+      ]
+
+      uses = [%{"type" => "tool_use", "id" => "toolu_1", "name" => "ok", "input" => %{}}]
+
+      send(self(), :before)
+      assert [%{"content" => "v"}] = Executor.run(uses, tools)
+      send(self(), :after)
+
+      # run/3 receives in this very process. An unselective receive would have
+      # eaten :before somewhere inside the batch.
+      assert_received :before
+      assert_received :after
+    end
+
+    test "leaves a monitor the caller owns alone" do
+      tools = [
+        Anthropix.Tool.new!(
+          name: "slow",
+          description: "test tool",
+          input_schema: %{"type" => "object"},
+          function: fn _ -> Process.sleep(30) && {:ok, "v"} end
+        )
+      ]
+
+      uses = [%{"type" => "tool_use", "id" => "toolu_1", "name" => "slow", "input" => %{}}]
+
+      # A process of the caller's own, dying while the batch runs. Its :DOWN
+      # belongs to the caller and must survive.
+      {pid, own_ref} = spawn_monitor(fn -> :ok end)
+
+      assert [%{"content" => "v"}] = Executor.run(uses, tools)
+
+      assert_received {:DOWN, ^own_ref, :process, ^pid, :normal}
+    end
+  end
 end
