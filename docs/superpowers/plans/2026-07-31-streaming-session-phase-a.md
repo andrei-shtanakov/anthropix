@@ -1332,8 +1332,11 @@ For each mutation: apply it, run the suite, record which tests failed, revert, c
 
 In `lib/anthropix/agent/machine.ex`, change `next_request/1` to return `state` unchanged instead of `%{state | iterations: state.iterations + 1}`.
 
-Run: `mix test`
-Expected: budget accounting fails — at minimum the machine's "carries the current messages and counts the call" and "refuses to exceed the budget", and the loop's `max_iterations` tests.
+Run: `mix test test/anthropix/agent/machine_test.exs` **first**, not the whole suite.
+
+Expected: the machine's budget tests fail — "does not authorise a tool round once the budget is spent" (with the counter stuck at 0, `0 >= 1` is false and the round is authorised) and "the budget error still carries the call that was made" (`iterations` reports 0 instead of 1).
+
+**Then run the full suite with a timeout**, because this mutation can hang rather than fail: with the counter never rising, a scenario that always asks for tools never reaches its budget and the loop recurses without end. A hang is a pass for this gate — it means the counter is load-bearing — but record it as a hang rather than as a failure, and do not wait on it indefinitely.
 
 Revert and confirm green.
 
