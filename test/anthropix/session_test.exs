@@ -391,13 +391,27 @@ defmodule Anthropix.SessionTest do
       # %Dispatcher{ref: ref} constraint, and dropping the
       # is_map_key(monitors, _) guard. Each keeps its head shape, a two-tuple
       # and a five-tuple, so a three-tuple exit falls past either one and this
-      # test stays green under both. Measured, separately, both ways. They are
-      # gated by a later task's test, not by this one; here they rest on
-      # inspection and a one-time mutation: probed against the routing below,
-      # a foreign two-tuple and a foreign :DOWN each fell past these clauses;
-      # dropping the ref constraint swallowed the two-tuple instead, dropping
-      # the monitors guard swallowed the :DOWN instead, and neither mutation
-      # showed up on the other's probe.
+      # test stays green under both. Measured, separately, both ways. The two
+      # do not stand in the same relation to being gated, and one word for
+      # both hides it:
+      #
+      #   * the %Dispatcher{ref: ref} constraint has no gate in the tree
+      #     today, and cannot yet have one: nothing here produces a two-tuple
+      #     carrying an observable effect mid tool round, so dropping the
+      #     constraint is unobservable rather than merely unpinned. A gate
+      #     becomes constructible once such a message exists. Forward
+      #     reference — no such test is written.
+      #   * the is_map_key(monitors, _) guard is gated nowhere, by design, and
+      #     is not waiting on anything. Dispatcher.handle/2 carries the same
+      #     guard, so dropping the session's copy changes which of two no-ops
+      #     runs and nothing else: there is no behaviour left for a test to
+      #     hold. session.ex says the same beside the clauses themselves.
+      #
+      # Both rest here on inspection and a one-time mutation: probed against
+      # the routing below, a foreign two-tuple and a foreign :DOWN each fell
+      # past these clauses; dropping the ref constraint swallowed the two-tuple
+      # instead, dropping the monitors guard swallowed the :DOWN instead, and
+      # neither mutation showed up on the other's probe.
       test_pid = self()
 
       pid =
