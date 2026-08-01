@@ -151,4 +151,81 @@ defmodule Anthropix.SessionTest do
              ]
     end
   end
+
+  describe "tool rounds" do
+    defp weather_tool(test_pid) do
+      Anthropix.Tool.new!(
+        name: "get_weather",
+        description: "Get the weather",
+        input_schema: %{"type" => "object"},
+        function: fn input ->
+          Kernel.send(test_pid, {:tool_ran, input})
+          {:ok, "17 degrees and raining"}
+        end
+      )
+    end
+
+    test "a tool call is announced, run, reported, and answered in a second round" do
+      test_pid = self()
+      client = Mock.client(&Mock.stream(&1, {:agent, :weather}))
+
+      pid = start_session(client, tools: [weather_tool(test_pid)])
+
+      {:ok, ref} = Session.send(pid, "What is the weather in London?")
+
+      assert_receive {:anthropix, ^pid, ^ref, {:round, 1}}, 500
+      assert_receive {:anthropix, ^pid, ^ref, {:tool_call, id, "get_weather", input}}, 1_000
+      assert is_binary(id)
+      assert is_map(input)
+
+      assert_receive {:tool_ran, ^input}, 1_000
+      assert_receive {:anthropix, ^pid, ^ref, {:tool_result, ^id, "get_weather", :ok}}, 1_000
+
+      # The tool's answer goes back to the model, which is what the second round is.
+      assert_receive {:anthropix, ^pid, ^ref, {:round, 2}}, 1_000
+      assert_receive {:anthropix, ^pid, ^ref, {:done, %Result{}}}, 1_000
+    end
+
+    test "a failing tool reports :error and the round still continues" do
+      client = Mock.client(&Mock.stream(&1, {:agent, :weather}))
+
+      failing =
+        Anthropix.Tool.new!(
+          name: "get_weather",
+          description: "Get the weather",
+          input_schema: %{"type" => "object"},
+          function: fn _ -> {:error, "the service is down"} end
+        )
+
+      pid = start_session(client, tools: [failing])
+
+      {:ok, ref} = Session.send(pid, "What is the weather in London?")
+
+      assert_receive {:anthropix, ^pid, ^ref, {:tool_result, _id, "get_weather", :error}}, 1_000
+
+      # A tool failure is the model's problem to handle, not the session's to
+      # die of: the conversation goes on to the next round.
+      assert_receive {:anthropix, ^pid, ^ref, {:round, 2}}, 1_000
+      assert_receive {:anthropix, ^pid, ^ref, {:done, %Result{}}}, 1_000
+    end
+
+    test "a foreign message during a tool round disturbs nothing" do
+      # The session runs the dispatcher in its own process, so its mailbox
+      # carries traffic the dispatcher knows nothing about. That traffic must
+      # neither be consumed as a tool outcome nor crash the round.
+      client = Mock.client(&Mock.stream(&1, {:agent, :weather}))
+      test_pid = self()
+
+      pid = start_session(client, tools: [weather_tool(test_pid)])
+
+      {:ok, ref} = Session.send(pid, "What is the weather in London?")
+      assert_receive {:anthropix, ^pid, ^ref, {:tool_call, _, _, _}}, 1_000
+
+      Kernel.send(pid, :nothing_to_do_with_you)
+      Kernel.send(pid, {:DOWN, make_ref(), :process, self(), :normal})
+
+      assert_receive {:anthropix, ^pid, ^ref, {:done, %Result{}}}, 2_000
+      assert Process.alive?(pid)
+    end
+  end
 end

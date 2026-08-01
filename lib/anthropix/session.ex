@@ -38,17 +38,6 @@ defmodule Anthropix.Session do
   **This is noise reduction, not a security boundary:** `{:done, result}`
   carries the whole conversation, tool results included.
 
-  > #### `:tools` is not wired up yet {: .warning}
-  >
-  > TODO(task-4): delete this note once tool rounds are implemented — it
-  > describes a gap, not a feature.
-  >
-  > `:tools` is a validated `start_link/2` option and `{:tool_call, ...}` /
-  > `{:tool_result, ...}` are real message shapes above, but no code path
-  > emits them yet. Starting a session with `:tools` today runs fine right up
-  > until the model actually asks for one — then the session hits an
-  > unhandled branch and exits, taking its linked owner down with it.
-
   ## Example
 
       {:ok, session} = Anthropix.Session.start_link(client,
@@ -70,6 +59,7 @@ defmodule Anthropix.Session do
   alias Anthropix.Agent.{Error, Machine, Result}
   alias Anthropix.Session.StreamEvents
   alias Anthropix.Tool
+  alias Anthropix.Tool.Dispatcher
 
   @options_schema NimbleOptions.new!(
                     tools: [
@@ -123,8 +113,6 @@ defmodule Anthropix.Session do
   `opts` carries the session's own options — `:tools`, `:subscriber`,
   `:max_iterations`, `:max_concurrency`, `:emit_thinking` — and, alongside
   them, the base API params: `:model`, `:system`, `:max_tokens` and the rest.
-  See the moduledoc warning above: `:tools` is accepted and validated, but not
-  yet wired to a tool round.
 
   The API params are fixed for the life of the session. `send/3` varies only
   the message; a conversation that needs a different model or system prompt is
@@ -224,6 +212,20 @@ defmodule Anthropix.Session do
     end
   end
 
+  # The dispatcher's own messages, offered before the catch-all. `Dispatcher.
+  # handle/2` returns `{:continue, state}` unchanged for anything that is not
+  # its business — never raises — so it is safe to offer it every message
+  # once a dispatcher is active, including traffic that belongs to neither it
+  # nor the session. This clause must stay below the two stream clauses
+  # above: a dispatcher is only ever active while `stream_task` is `nil`, but
+  # placing it first would let it shadow a live stream's messages regardless.
+  def handle_info(message, %{dispatcher: %Dispatcher{}} = state) do
+    case Dispatcher.handle(state.dispatcher, message) do
+      {:continue, dispatcher} -> {:noreply, %{state | dispatcher: dispatcher}}
+      {:complete, results} -> tools_done(state, results)
+    end
+  end
+
   # Anything else is not this session's business, or is bookkeeping for a task
   # whose result has already been processed.
   def handle_info(_message, state), do: {:noreply, state}
@@ -256,9 +258,58 @@ defmodule Anthropix.Session do
 
   defp classify(state, response) do
     case Machine.response(state.machine, response) do
-      {:done, result} -> terminate_request(state, {:done, result})
-      {:error, _error} = failure -> terminate_request(state, failure)
+      {:call_tools, tool_uses, machine} ->
+        state = %{state | machine: machine}
+        Enum.each(tool_uses, &emit(state, {:tool_call, &1["id"], &1["name"], &1["input"]}))
+        start_tools(state, tool_uses)
+
+      {:done, result} ->
+        terminate_request(state, {:done, result})
+
+      {:error, _error} = failure ->
+        terminate_request(state, failure)
     end
+  end
+
+  # `max_concurrency` defaults to the batch size, matching `Executor.run/3`.
+  # The batch is never empty on this path — `Machine.response/2` only returns
+  # `:call_tools` with a non-empty list — but the `max/2` floor costs nothing
+  # and keeps this from ever handing `Dispatcher.start/3` a non-positive
+  # window, which it raises on.
+  defp start_tools(state, tool_uses) do
+    window = state.machine.max_concurrency || max(length(tool_uses), 1)
+
+    case Dispatcher.start(tool_uses, state.tools, window) do
+      {:continue, dispatcher} -> {:noreply, %{state | dispatcher: dispatcher}}
+      {:complete, results} -> tools_done(state, results)
+    end
+  end
+
+  defp tools_done(state, results) do
+    Enum.each(
+      results,
+      &emit(
+        state,
+        {:tool_result, &1["tool_use_id"], tool_name(state, &1),
+         if(&1["is_error"], do: :error, else: :ok)}
+      )
+    )
+
+    state = %{state | dispatcher: nil, machine: Machine.tools_done(state.machine, results)}
+    {:noreply, advance(state)}
+  end
+
+  # `Dispatcher` results carry `tool_use_id` and `is_error` but not the tool
+  # name, so it is recovered from the machine's pending round rather than
+  # invented from a second source. This must run before `Machine.tools_done/2`
+  # clears `pending` — `tools_done/2` above is what keeps that order.
+  defp tool_name(%{machine: %{pending: pending}}, %{"tool_use_id" => id}) do
+    pending
+    |> Map.get("content", [])
+    |> Enum.find_value(fn
+      %{"type" => "tool_use", "id" => ^id, "name" => name} -> name
+      _block -> nil
+    end)
   end
 
   # One place decides that a request is over, so "exactly one terminal event"

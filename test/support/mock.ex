@@ -286,6 +286,85 @@ defmodule Anthropix.Mock do
   }
 
   @stream_mocks %{
+    {:agent, :weather, 1} => [
+      %{
+        "type" => "message_start",
+        "message" => %{
+          "content" => [],
+          "id" => "msg_agent_weather_1",
+          "model" => "claude-3-haiku-20240307",
+          "role" => "assistant",
+          "stop_reason" => nil,
+          "stop_sequence" => nil,
+          "type" => "message",
+          "usage" => %{"input_tokens" => 10, "output_tokens" => 1}
+        }
+      },
+      %{
+        "type" => "content_block_start",
+        "index" => 0,
+        "content_block" => %{
+          "id" => "toolu_agent_weather",
+          "input" => %{},
+          "name" => "get_weather",
+          "type" => "tool_use"
+        }
+      },
+      %{
+        "type" => "content_block_delta",
+        "index" => 0,
+        "delta" => %{"partial_json" => "", "type" => "input_json_delta"}
+      },
+      %{
+        "type" => "content_block_delta",
+        "index" => 0,
+        "delta" => %{"partial_json" => "{\"location\"", "type" => "input_json_delta"}
+      },
+      %{
+        "type" => "content_block_delta",
+        "index" => 0,
+        "delta" => %{"partial_json" => ": \"London\"}", "type" => "input_json_delta"}
+      },
+      %{"type" => "content_block_stop", "index" => 0},
+      %{
+        "type" => "message_delta",
+        "delta" => %{"stop_reason" => "tool_use", "stop_sequence" => nil},
+        "usage" => %{"output_tokens" => 5}
+      },
+      %{"type" => "message_stop"}
+    ],
+    {:agent, :weather, 3} => [
+      %{
+        "type" => "message_start",
+        "message" => %{
+          "content" => [],
+          "id" => "msg_agent_weather_2",
+          "model" => "claude-3-haiku-20240307",
+          "role" => "assistant",
+          "stop_reason" => nil,
+          "stop_sequence" => nil,
+          "type" => "message",
+          "usage" => %{"input_tokens" => 20, "output_tokens" => 1}
+        }
+      },
+      %{
+        "type" => "content_block_start",
+        "index" => 0,
+        "content_block" => %{"text" => "", "type" => "text"}
+      },
+      %{
+        "type" => "content_block_delta",
+        "index" => 0,
+        "delta" => %{"text" => "It is 17 degrees and raining in London.", "type" => "text_delta"}
+      },
+      %{"type" => "content_block_stop", "index" => 0},
+      %{
+        "type" => "message_delta",
+        "delta" => %{"stop_reason" => "end_turn", "stop_sequence" => nil},
+        "usage" => %{"output_tokens" => 10}
+      },
+      %{"type" => "message_stop"}
+    ],
     # A stream that starts normally and then fails part-way through, which the
     # API signals with an `error` event rather than a non-2xx status.
     messages_error: [
@@ -719,6 +798,23 @@ defmodule Anthropix.Mock do
   @spec stream(Plug.Conn.t(), term()) :: Plug.Conn.t()
   def stream(conn, name) when is_atom(name) do
     Enum.reduce(@stream_mocks[name], send_chunked(conn, 200), fn chunk, conn ->
+      {:ok, conn} = chunk(conn, to_sse_event(chunk))
+      conn
+    end)
+  end
+
+  def stream(conn, {:agent, scenario}) do
+    # Manually run through the json parser plug
+    opts = Plug.Parsers.init(parsers: [:json], json_decoder: Jason)
+    conn = Plug.Parsers.call(conn, opts)
+
+    turns = length(conn.body_params["messages"])
+
+    events =
+      Map.get(@stream_mocks, {:agent, scenario, turns}) ||
+        Map.fetch!(@stream_mocks, {:agent, scenario, :any})
+
+    Enum.reduce(events, send_chunked(conn, 200), fn chunk, conn ->
       {:ok, conn} = chunk(conn, to_sse_event(chunk))
       conn
     end)
