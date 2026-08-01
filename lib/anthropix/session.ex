@@ -133,9 +133,11 @@ defmodule Anthropix.Session do
   `message` is either a string, which becomes a user turn, or a list of content
   blocks for a turn that carries more than text.
 
-  Continuity across requests is not yet implemented: a finished request's
-  history is its own *input*, not its outcome, so the next `send/3` on the
-  same session builds on what was asked, not on what the model answered.
+  Continuity across requests is partial: `Machine.tools_done/2` folds each
+  completed tool round — the assistant's `tool_use` turn and its
+  `tool_result` turn — into history, so the next `send/3` on the same
+  session builds on what was asked, plus any completed tool round, but not
+  on the model's final answer to the request as a whole.
   """
   @spec send(GenServer.server(), String.t() | [map()], keyword()) ::
           {:ok, reference()} | {:error, :busy}
@@ -212,13 +214,27 @@ defmodule Anthropix.Session do
     end
   end
 
-  # The dispatcher's own messages, offered before the catch-all. `Dispatcher.
-  # handle/2` returns `{:continue, state}` unchanged for anything that is not
-  # its business — never raises — so it is safe to offer it every message
-  # once a dispatcher is active, including traffic that belongs to neither it
-  # nor the session. This clause must stay below the two stream clauses
-  # above: a dispatcher is only ever active while `stream_task` is `nil`, but
-  # placing it first would let it shadow a live stream's messages regardless.
+  # The dispatcher's own messages, offered before the catch-all.
+  # `Dispatcher.handle/2` returns `{:continue, state}` unchanged for anything
+  # that is not its business — never raises — so it is safe to offer it every
+  # message once a dispatcher is active.
+  #
+  # The position of this clause relative to the two stream clauses above is
+  # deliberate but not load-bearing, and no test can pin it: `stream_task` and
+  # `dispatcher` are mutually exclusive by construction. A dispatcher is only
+  # ever set from `start_tools/2`, downstream of the result clause that has
+  # already nil'd `stream_task`; and `stream_task` is only ever set from
+  # `start_request/2`, downstream of either a `send/3` on an idle session or
+  # `tools_done/2`, which nils the dispatcher first. So this clause can never
+  # see a message that belongs to a live stream, wherever it sits. Keep it
+  # here anyway: the invariant is what makes the ordering redundant, and this
+  # ordering is what keeps a change to the invariant from becoming a silent
+  # mis-routing rather than a visible one.
+  #
+  # `{:cancelled, _}` is deliberately unmatched below: it needs `mode:
+  # :draining`, which only `Dispatcher.cancel/1` and `shutdown/1` set, and B1
+  # calls neither. B2's `cancel/2` is what makes it reachable — add the
+  # branch there, not here.
   def handle_info(message, %{dispatcher: %Dispatcher{}} = state) do
     case Dispatcher.handle(state.dispatcher, message) do
       {:continue, dispatcher} -> {:noreply, %{state | dispatcher: dispatcher}}
