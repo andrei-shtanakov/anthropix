@@ -646,22 +646,37 @@ Append to `test/anthropix/tool/dispatcher_test.exs`:
   end
 
   # Drives the dispatcher to completion the way a blocking caller would.
-  # Note it matches on start/3's verdict before receiving anything: a batch of
+  #
+  # It matches start/3's verdict before receiving anything — a batch of
   # only-unknown tool names is already complete and no message will ever arrive.
+  #
+  # The receive is **selective**, and that is not a detail: an unselective one
+  # would swallow the {:enter, _} / {:leave, _} trace the concurrency test
+  # relies on, leaving an empty mailbox and an assertion that passes on nothing.
+  # It matches only this dispatcher's own ref namespace and only :DOWN messages
+  # for monitors it holds.
   defp drain({:complete, results}), do: results
 
   defp drain({:continue, state}), do: drain(state)
 
-  defp drain(state) do
+  defp drain(%{ref: ref, monitors: monitors} = state) do
     receive do
-      message ->
-        case Dispatcher.handle(state, message) do
-          {:continue, state} -> drain(state)
-          {:complete, results} -> results
-          {:cancelled, state} -> drain(state)
-        end
+      {^ref, _payload} = message ->
+        step(state, message)
+
+      {:DOWN, monitor_ref, :process, _pid, _reason} = message
+      when is_map_key(monitors, monitor_ref) ->
+        step(state, message)
     after
       2_000 -> flunk("dispatcher never completed")
+    end
+  end
+
+  defp step(state, message) do
+    case Dispatcher.handle(state, message) do
+      {:continue, state} -> drain(state)
+      {:complete, results} -> results
+      {:cancelled, state} -> drain(state)
     end
   end
 
@@ -716,6 +731,10 @@ Append to `test/anthropix/tool/dispatcher_test.exs`:
         end)
 
       assert peak <= 2
+
+      # Guard against the assertion above passing on an empty trace: if drain/1
+      # ever swallows these messages again, this fails first and says why.
+      assert length(trace) == 8, "the enter/leave trace must survive drain/1"
     end
 
     test "an unknown tool name becomes an error result without running anything" do
@@ -760,12 +779,68 @@ Append to `test/anthropix/tool/dispatcher_test.exs`:
     end
 
     test "a late reply arriving after a timeout does not replace the timeout result" do
-      # The worker is killed on timeout, but its reply may already be in the
-      # mailbox. The timed-out entry is marked, so the late reply is ignored.
-      tools = [tool("racer", fn _ -> Process.sleep(30) && {:ok, "too late"} end, timeout: 20)]
+      # Driven through handle/2 directly rather than racing a sleep. A worker
+      # killed inside Process.sleep never reaches its send, so a timing-based
+      # version of this test would exercise timeout -> :DOWN -> nothing and
+      # never produce the late reply it is named for — leaving the timed_out
+      # marker pinned by nothing.
+      tools = [tool("racer", fn _ -> {:ok, "too late"} end, timeout: 20)]
 
-      assert [result] = drain(Dispatcher.start([tool_use("toolu_1", "racer")], tools, 1))
+      assert {:continue, state} = Dispatcher.start([tool_use("toolu_1", "racer")], tools, 1)
+      assert [pid] = Map.keys(state.active)
+      ref = state.ref
+
+      # 1. The deadline fires first and chooses the outcome.
+      assert {:continue, state} = Dispatcher.handle(state, {ref, {:tool_timeout, pid}})
+      assert %{timed_out: true} = state.active[pid]
+
+      # 2. The worker's reply lands afterwards and must not win.
+      outcome = {:returned, {:ok, "too late"}}
+      assert {:continue, state} = Dispatcher.handle(state, {ref, {pid, {:outcome, outcome}}})
+      assert %{timed_out: true} = state.active[pid], "the entry must stay until its :DOWN"
+
+      # 3. The :DOWN releases the slot, exactly once.
+      monitor_ref = state.active[pid].monitor_ref
+      down = {:DOWN, monitor_ref, :process, pid, :killed}
+      assert {:complete, [result]} = Dispatcher.handle(state, down)
+
       assert result["content"] == "The tool timed out after 20ms"
+    end
+
+    test "a reply that beats its deadline wins over the timeout" do
+      # The mirror of the test above: same three messages, first two swapped.
+      tools = [tool("racer", fn _ -> {:ok, "in time"} end, timeout: 20)]
+
+      assert {:continue, state} = Dispatcher.start([tool_use("toolu_1", "racer")], tools, 1)
+      assert [pid] = Map.keys(state.active)
+      ref = state.ref
+      monitor_ref = state.active[pid].monitor_ref
+
+      outcome = {:returned, {:ok, "in time"}}
+      assert {:complete, [result]} = Dispatcher.handle(state, {ref, {pid, {:outcome, outcome}}})
+      assert result["content"] == "in time"
+
+      # The now-stale timeout and :DOWN are ignored: their entry is gone.
+      assert {:complete, _} = Dispatcher.handle(state, {ref, {:tool_timeout, pid}})
+      assert {:complete, _} = Dispatcher.handle(state, {:DOWN, monitor_ref, :process, pid, :normal})
+    end
+
+    test "a message for an entry that has already settled is ignored" do
+      # This is what replaces stage one's explicit mailbox flush: a lookup miss
+      # rather than a timing-sensitive receive ... after 0.
+      tools = [tool("done", fn _ -> {:ok, "v"} end)]
+
+      assert {:continue, state} = Dispatcher.start([tool_use("toolu_1", "done")], tools, 1)
+      assert [pid] = Map.keys(state.active)
+      ref = state.ref
+
+      outcome = {:returned, {:ok, "v"}}
+      assert {:complete, [result]} = Dispatcher.handle(state, {ref, {pid, {:outcome, outcome}}})
+      assert result["content"] == "v"
+
+      # A duplicate outcome for the same, now-absent, pid changes nothing.
+      assert {:complete, [^result]} =
+               Dispatcher.handle(state, {ref, {pid, {:outcome, outcome}}})
     end
 
     test "no stacktrace reaches the content" do
@@ -793,9 +868,29 @@ defmodule Anthropix.Tool.Dispatcher do
 
   alias Anthropix.Tool
 
-  defstruct [:tools, :max_concurrency, queue: [], active: %{}, results: %{}, mode: :running]
+  defstruct [
+    :ref,
+    :tools,
+    :max_concurrency,
+    queue: [],
+    active: %{},
+    monitors: %{},
+    results: %{},
+    mode: :running
+  ]
 
   @type t() :: %__MODULE__{}
+
+  # `ref` namespaces every message this dispatcher sends itself, and `monitors`
+  # maps monitor_ref -> pid for the entries it is currently watching.
+  #
+  # Both exist so a driver can receive **selectively**. A blocking driver runs
+  # in the caller's own process, so an unselective `receive` would consume and
+  # silently discard every unrelated message that process owns — including
+  # monitor replies belonging to the caller's own code. Matching on `ref`
+  # claims exactly this dispatcher's traffic; matching a `:DOWN` only when its
+  # monitor_ref is in `monitors` claims exactly the deaths it is watching for.
+  # Everything else stays in the mailbox, where it belongs.
 
   @doc """
   Starts as many tools as the window allows and returns the state.
@@ -810,9 +905,14 @@ defmodule Anthropix.Tool.Dispatcher do
   # return would leave the driver waiting forever for a message nothing sends.
   @spec start([map()], [Tool.t()], pos_integer()) :: {:continue, t()} | {:complete, [map()]}
   def start(tool_uses, tools, max_concurrency) do
-    queue = Enum.with_index(tool_uses) |> Enum.map(fn {use, index} -> {index, use} end)
+    queue = Enum.with_index(tool_uses, fn use, index -> {index, use} end)
 
-    %__MODULE__{tools: tools, max_concurrency: max_concurrency, queue: queue}
+    %__MODULE__{
+      ref: make_ref(),
+      tools: tools,
+      max_concurrency: max_concurrency,
+      queue: queue
+    }
     |> fill()
     |> settle()
   end
@@ -824,8 +924,24 @@ defmodule Anthropix.Tool.Dispatcher do
   the worker has it as `self()`, and `:DOWN` carries it too — so all three
   message kinds look up the same way with no handshake to arrange.
   """
+  Every message this dispatcher sends itself is wrapped `{ref, payload}`, so a
+  driver can claim its traffic and nothing else. `handle/2` unwraps the envelope
+  before dispatching on the payload.
+  """
   @spec handle(t(), term()) :: {:continue, t()} | {:complete, [map()]} | {:cancelled, t()}
-  def handle(%__MODULE__{} = state, {pid, {:outcome, outcome}}) when is_pid(pid) do
+  def handle(%__MODULE__{ref: ref} = state, {ref, payload}), do: handle_payload(state, payload)
+
+  # A :DOWN is not ours to interpret unless we are the ones monitoring it. The
+  # guard is on monitor_ref rather than pid: monitor refs are unique for the
+  # life of the VM, so a caller's own monitor on the same pid cannot collide.
+  def handle(%__MODULE__{monitors: monitors} = state, {:DOWN, monitor_ref, :process, pid, reason})
+      when is_map_key(monitors, monitor_ref) do
+    handle_down(state, monitor_ref, pid, reason)
+  end
+
+  def handle(%__MODULE__{} = state, _other), do: {:continue, state}
+
+  defp handle_payload(%__MODULE__{} = state, {pid, {:outcome, outcome}}) when is_pid(pid) do
     case Map.fetch(state.active, pid) do
       # Already settled — a reply that raced its own timeout, or a stale message
       # from a round that is over. The entry is gone, so it is ignored. This is
@@ -850,7 +966,7 @@ defmodule Anthropix.Tool.Dispatcher do
     end
   end
 
-  def handle(%__MODULE__{} = state, {:tool_timeout, pid}) do
+  defp handle_payload(%__MODULE__{} = state, {:tool_timeout, pid}) do
     case Map.fetch(state.active, pid) do
       :error ->
         settle(state)
@@ -869,7 +985,9 @@ defmodule Anthropix.Tool.Dispatcher do
     end
   end
 
-  def handle(%__MODULE__{} = state, {:DOWN, _ref, :process, pid, reason}) do
+  defp handle_down(%__MODULE__{} = state, monitor_ref, pid, reason) do
+    state = %{state | monitors: Map.delete(state.monitors, monitor_ref)}
+
     case Map.fetch(state.active, pid) do
       :error ->
         settle(state)
@@ -888,8 +1006,6 @@ defmodule Anthropix.Tool.Dispatcher do
         |> settle()
     end
   end
-
-  def handle(%__MODULE__{} = state, _other), do: {:continue, state}
 
   defp fill(%__MODULE__{mode: :draining} = state), do: state
 
@@ -912,11 +1028,12 @@ defmodule Anthropix.Tool.Dispatcher do
       tool ->
         input = Map.get(tool_use, "input", %{})
         parent = self()
+        ref = state.ref
 
         {pid, monitor_ref} =
-          spawn_monitor(fn -> send(parent, {self(), {:outcome, run_tool(tool, input)}}) end)
+          spawn_monitor(fn -> send(parent, {ref, {self(), {:outcome, run_tool(tool, input)}}}) end)
 
-        timer_ref = Process.send_after(parent, {:tool_timeout, pid}, tool.timeout)
+        timer_ref = Process.send_after(parent, {ref, {:tool_timeout, pid}}, tool.timeout)
 
         entry = %{
           pid: pid,
@@ -928,7 +1045,12 @@ defmodule Anthropix.Tool.Dispatcher do
           timed_out: false
         }
 
-        %{state | queue: rest, active: Map.put(state.active, pid, entry)}
+        %{
+          state
+          | queue: rest,
+            active: Map.put(state.active, pid, entry),
+            monitors: Map.put(state.monitors, monitor_ref, pid)
+        }
     end
   end
 
@@ -1104,7 +1226,7 @@ Append to `test/anthropix/tool/dispatcher_test.exs`:
       uses = for i <- 1..3, do: tool_use("toolu_#{i}", "t#{i}")
 
       # Window of one: only the first tool can have started.
-      state = Dispatcher.start(uses, tools, 1)
+      {:continue, state} = Dispatcher.start(uses, tools, 1)
       assert_receive {:started, "t1"}, 500
 
       state = Dispatcher.cancel(state)
@@ -1126,7 +1248,7 @@ Append to `test/anthropix/tool/dispatcher_test.exs`:
         end)
       ]
 
-      state = Dispatcher.start([tool_use("toolu_1", "running")], tools, 1)
+      {:continue, state} = Dispatcher.start([tool_use("toolu_1", "running")], tools, 1)
       assert_receive {:started, "running"}, 500
 
       state = Dispatcher.cancel(state)
@@ -1138,7 +1260,7 @@ Append to `test/anthropix/tool/dispatcher_test.exs`:
 
     test "cancelling with an empty queue still drains the active set" do
       tools = [tool("only", fn _ -> Process.sleep(40) && {:ok, "x"} end)]
-      state = Dispatcher.start([tool_use("toolu_1", "only")], tools, 4)
+      {:continue, state} = Dispatcher.start([tool_use("toolu_1", "only")], tools, 4)
 
       assert {:cancelled, _state} = state |> Dispatcher.cancel() |> drain_until_cancelled()
     end
@@ -1154,7 +1276,7 @@ Append to `test/anthropix/tool/dispatcher_test.exs`:
       # Without the timer surviving cancel, this would hang until the test's own
       # timeout rather than draining.
       tools = [tool("hung", fn _ -> Process.sleep(5_000) end, timeout: 60)]
-      state = Dispatcher.start([tool_use("toolu_1", "hung")], tools, 1)
+      {:continue, state} = Dispatcher.start([tool_use("toolu_1", "hung")], tools, 1)
 
       assert {:cancelled, _state} = state |> Dispatcher.cancel() |> drain_until_cancelled()
     end
@@ -1173,7 +1295,7 @@ Append to `test/anthropix/tool/dispatcher_test.exs`:
         end)
       ]
 
-      state = Dispatcher.start([tool_use("toolu_1", "long")], tools, 1)
+      {:continue, state} = Dispatcher.start([tool_use("toolu_1", "long")], tools, 1)
       assert_receive {:started, "long"}, 500
 
       [pid] = Enum.map(state.active, fn {_ref, entry} -> entry.pid end)
@@ -1186,16 +1308,24 @@ Append to `test/anthropix/tool/dispatcher_test.exs`:
   end
 
   # Feeds messages in until the dispatcher reports it has drained.
-  defp drain_until_cancelled(state) do
+  defp drain_until_cancelled(%{ref: ref, monitors: monitors} = state) do
     receive do
-      message ->
-        case Dispatcher.handle(state, message) do
-          {:cancelled, state} -> {:cancelled, state}
-          {:continue, state} -> drain_until_cancelled(state)
-          {:complete, _results} -> flunk("completed instead of cancelling")
-        end
+      {^ref, _payload} = message ->
+        cancel_step(state, message)
+
+      {:DOWN, monitor_ref, :process, _pid, _reason} = message
+      when is_map_key(monitors, monitor_ref) ->
+        cancel_step(state, message)
     after
       2_000 -> flunk("dispatcher never drained")
+    end
+  end
+
+  defp cancel_step(state, message) do
+    case Dispatcher.handle(state, message) do
+      {:cancelled, state} -> {:cancelled, state}
+      {:continue, state} -> drain_until_cancelled(state)
+      {:complete, _results} -> flunk("completed instead of cancelling")
     end
   end
 ```
@@ -1303,17 +1433,36 @@ defmodule Anthropix.Tool.Executor do
 
   defp collect({:continue, state}), do: collect(state)
 
-  defp collect(state) do
+  # This receive runs in the **caller's own process** — whoever called
+  # Executor.run/3, which for the agent loop is the caller of Agent.chat/3, and
+  # in phase B will be a GenServer. An unselective receive here would consume and
+  # silently discard every unrelated message that process owns for the duration
+  # of a tool batch. Stage one had no such exposure: async_stream received on its
+  # own refs, and invoke/2's blocking receive matched pinned refs inside a stream
+  # worker rather than in the caller.
+  #
+  # So: only this dispatcher's own ref namespace, and only :DOWN messages for
+  # monitors it holds. A caller's own monitor on the same pid carries a different
+  # monitor_ref and is left alone.
+  defp collect(%{ref: ref, monitors: monitors} = state) do
     receive do
-      message ->
-        case Dispatcher.handle(state, message) do
-          {:continue, state} -> collect(state)
-          {:complete, results} -> results
-          # The synchronous path has no cancellation source, so this is
-          # unreachable — matched rather than left to raise, because a
-          # FunctionClauseError here would take the caller's whole batch down.
-          {:cancelled, state} -> collect(state)
-        end
+      {^ref, _payload} = message ->
+        step(state, message)
+
+      {:DOWN, monitor_ref, :process, _pid, _reason} = message
+      when is_map_key(monitors, monitor_ref) ->
+        step(state, message)
+    end
+  end
+
+  defp step(state, message) do
+    case Dispatcher.handle(state, message) do
+      {:continue, state} -> collect(state)
+      {:complete, results} -> results
+      # The synchronous path has no cancellation source, so this is
+      # unreachable — matched rather than left to raise, because a
+      # FunctionClauseError here would take the caller's whole batch down.
+      {:cancelled, state} -> collect(state)
     end
   end
 end
@@ -1321,20 +1470,78 @@ end
 
 Note the change from `Keyword.get(opts, :max_concurrency) || ...` to the three-argument default: this closes the deferred item where `max_concurrency: 0` passed through as truthy.
 
-- [ ] **Step 2: Run the executor's existing tests unchanged**
+- [ ] **Step 2: RED — pin that `run/3` leaves the caller's mailbox alone**
+
+This is the one behaviour `Executor` gains a test for, because it is the one the rewrite puts at risk. Add to `test/anthropix/tool/executor_test.exs`:
+
+```elixir
+  describe "run/3 mailbox isolation" do
+    test "leaves unrelated messages in the caller's mailbox" do
+      tools = [
+        Anthropix.Tool.new!(
+          name: "ok",
+          description: "test tool",
+          input_schema: %{"type" => "object"},
+          function: fn _ -> {:ok, "v"} end
+        )
+      ]
+
+      uses = [%{"type" => "tool_use", "id" => "toolu_1", "name" => "ok", "input" => %{}}]
+
+      send(self(), :before)
+      assert [%{"content" => "v"}] = Executor.run(uses, tools)
+      send(self(), :after)
+
+      # run/3 receives in this very process. An unselective receive would have
+      # eaten :before somewhere inside the batch.
+      assert_received :before
+      assert_received :after
+    end
+
+    test "leaves a monitor the caller owns alone" do
+      tools = [
+        Anthropix.Tool.new!(
+          name: "slow",
+          description: "test tool",
+          input_schema: %{"type" => "object"},
+          function: fn _ -> Process.sleep(30) && {:ok, "v"} end
+        )
+      ]
+
+      uses = [%{"type" => "tool_use", "id" => "toolu_1", "name" => "slow", "input" => %{}}]
+
+      # A process of the caller's own, dying while the batch runs. Its :DOWN
+      # belongs to the caller and must survive.
+      {pid, own_ref} = spawn_monitor(fn -> :ok end)
+
+      assert [%{"content" => "v"}] = Executor.run(uses, tools)
+
+      assert_received {:DOWN, ^own_ref, :process, ^pid, :normal}
+    end
+  end
+```
+
+- [ ] **Step 3: Run the new tests and watch them fail**
+
+Run: `mix test test/anthropix/tool/executor_test.exs`
+Expected: both FAIL against the rewritten `run/3` **if** its receive is unselective — the first because `:before` was consumed, the second because the caller's `:DOWN` was. Write the selective version only after seeing that.
+
+If you implement the selective receive first and these pass immediately, say so plainly rather than presenting a red-green cycle you did not run.
+
+- [ ] **Step 4: Run the executor's existing tests unchanged**
 
 Run: `mix test test/anthropix/tool/executor_test.exs`
 Expected: PASS, 14 tests, with no edits to the test file beyond the `encode_content/1` block moved in task 4. If a test needs changing, the rewrite altered behaviour — fix the code, not the test.
 
-- [ ] **Step 3: Verify the whole suite and a clean build**
+- [ ] **Step 5: Verify the whole suite and a clean build**
 
 Run: `mix test && mix compile --force --warnings-as-errors && mix docs`
 Expected: 0 failures; both exit 0; no doc warnings.
 
-- [ ] **Step 4: Commit**
+- [ ] **Step 6: Commit**
 
 ```bash
-git add lib/anthropix/tool/executor.ex
+git add lib/anthropix/tool/executor.ex test/anthropix/tool/executor_test.exs
 git commit -m "make the executor a blocking driver of the dispatcher"
 ```
 
