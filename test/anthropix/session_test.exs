@@ -346,6 +346,65 @@ defmodule Anthropix.SessionTest do
       assert_receive {:anthropix, ^pid, ^ref, {:done, %Result{}}}, 2_000
       assert Process.alive?(pid)
     end
+
+    # Blocks on a gate so the test can hold a tool round open and observe
+    # what the session does with messages while a dispatcher is live, before
+    # letting the round complete. `timeout: 60_000` follows the `slow` tool
+    # below (`session_test.exs`, "resource release" describe block) — long
+    # enough that the dispatcher's own tool timer cannot fire while the test
+    # holds the gate.
+    defp gated_tool(test_pid) do
+      Anthropix.Tool.new!(
+        name: "get_weather",
+        description: "Get the weather",
+        input_schema: %{"type" => "object"},
+        function: fn _input ->
+          Kernel.send(test_pid, {:tool_gate, self()})
+
+          receive do
+            :release -> :ok
+          end
+
+          {:ok, "17 degrees and raining"}
+        end,
+        timeout: 60_000
+      )
+    end
+
+    test "a foreign message is not consumed by the dispatcher during a tool round" do
+      # B1's clause matched ANY message once a dispatcher was live and handed it
+      # to Dispatcher.handle/2, which answers {:continue, state} for anything it
+      # does not recognise — so a foreign message was silently absorbed. Under
+      # trap_exit that would swallow {:EXIT, owner, reason}. The session must
+      # route only the dispatcher's own ref and its own monitors to it.
+      #
+      # This test is not a gate on that routing restriction: Dispatcher.handle/2
+      # answers {:continue, state} unchanged for anything it does not recognise,
+      # so loose and narrow routing are observably identical here, and this
+      # passes against B1's code as-is. It is scenario coverage, pinned by
+      # inspection and a one-time mutation recorded in the task's report, not
+      # by this assertion. The routing restriction itself is pinned by a later
+      # task's test, once EXIT handling gives a foreign message somewhere to go
+      # that a loosely-routed dispatcher would otherwise swallow.
+      test_pid = self()
+
+      pid =
+        start_session(Mock.client(&Mock.stream(&1, {:agent, :weather})),
+          tools: [gated_tool(test_pid)]
+        )
+
+      {:ok, ref} = Session.send(pid, "Weather?")
+      assert_receive {:tool_gate, gate_pid}, 1_000
+
+      Kernel.send(pid, {:probe, self()})
+      Kernel.send(pid, {:EXIT, spawn(fn -> :ok end), :some_reason})
+
+      # The catch-all must be what sees these, not the dispatcher clause.
+      assert :sys.get_state(pid).dispatcher != nil
+
+      Kernel.send(gate_pid, :release)
+      assert_receive {:anthropix, ^pid, ^ref, {:done, %Result{}}}, 2_000
+    end
   end
 
   describe "terminality" do

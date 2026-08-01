@@ -218,37 +218,45 @@ defmodule Anthropix.Session do
     end
   end
 
-  # The dispatcher's own messages, offered before the catch-all.
-  # `Dispatcher.handle/2` returns `{:continue, state}` unchanged for anything
-  # that is not its business — never raises — so it is safe to offer it every
-  # message once a dispatcher is active.
+  # The dispatcher's own messages, and only those. `Dispatcher.handle/2` guards
+  # the same two shapes internally, and B1 relied on that plus a `{:continue,
+  # state}` answer for everything else — which meant every foreign message was
+  # absorbed here and silently reported as "handled". Under `trap_exit` that
+  # would swallow `{:EXIT, owner, reason}`.
   #
-  # The position of this clause relative to the two stream clauses above is
-  # deliberate but not load-bearing, and no test can pin it: `stream_task` and
-  # `dispatcher` are mutually exclusive by construction. A dispatcher is only
-  # ever set from `start_tools/2`, downstream of the result clause that has
-  # already nil'd `stream_task`; and `stream_task` is only ever set from
-  # `start_request/2`, downstream of either a `send/3` on an idle session or
-  # `tools_done/2`, which nils the dispatcher first. So this clause can never
-  # see a message that belongs to a live stream, wherever it sits. Keep it
-  # here anyway: the invariant is what makes the ordering redundant, and this
-  # ordering is what keeps a change to the invariant from becoming a silent
-  # mis-routing rather than a visible one.
+  # Repeating `ref` across the two arguments is a match constraint, not a
+  # rebind: the message's ref must equal this dispatcher's.
+  #
+  # Dispatcher clauses intentionally precede EXIT handling and must remain
+  # ownership-scoped; the owner-exit test pins that they cannot consume
+  # foreign lifecycle messages.
   #
   # `{:cancelled, _}` is deliberately unmatched below: it needs `mode:
   # :draining`, which only `Dispatcher.cancel/1` and `shutdown/1` set, and B1
   # calls neither. B2's `cancel/2` is what makes it reachable — add the
   # branch there, not here.
-  def handle_info(message, %{dispatcher: %Dispatcher{}} = state) do
-    case Dispatcher.handle(state.dispatcher, message) do
-      {:continue, dispatcher} -> {:noreply, %{state | dispatcher: dispatcher}}
-      {:complete, results} -> tools_done(state, results)
-    end
+  def handle_info({ref, _payload} = message, %{dispatcher: %Dispatcher{ref: ref}} = state) do
+    dispatch(state, message)
+  end
+
+  def handle_info(
+        {:DOWN, monitor_ref, :process, _pid, _reason} = message,
+        %{dispatcher: %Dispatcher{monitors: monitors}} = state
+      )
+      when is_map_key(monitors, monitor_ref) do
+    dispatch(state, message)
   end
 
   # Anything else is not this session's business, or is bookkeeping for a task
   # whose result has already been processed.
   def handle_info(_message, state), do: {:noreply, state}
+
+  defp dispatch(state, message) do
+    case Dispatcher.handle(state.dispatcher, message) do
+      {:continue, dispatcher} -> {:noreply, %{state | dispatcher: dispatcher}}
+      {:complete, results} -> tools_done(state, results)
+    end
+  end
 
   @doc false
   # Exposed for the idempotence test: OTP does not call terminate/2 twice, so
