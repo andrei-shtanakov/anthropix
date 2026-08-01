@@ -1,197 +1,76 @@
 defmodule Anthropix.Tool.Executor do
   @moduledoc false
 
-  require Logger
-
   alias Anthropix.Tool
-
-  @doc """
-  Turns a tool return value into `tool_result` content.
-
-  Binaries go out as they are; everything else is JSON encoded. A value that
-  cannot be encoded is a tool failure — there is deliberately no `inspect/1`
-  fallback, which would hide bugs and could put sensitive structures on the
-  wire.
-  """
-  @spec encode_content(term()) :: {:ok, binary()} | {:error, :not_json_encodable}
-  def encode_content(value) when is_binary(value), do: {:ok, value}
-
-  def encode_content(value) do
-    case Jason.encode(value) do
-      {:ok, json} -> {:ok, json}
-      {:error, _reason} -> {:error, :not_json_encodable}
-    end
-  rescue
-    _exception -> {:error, :not_json_encodable}
-  end
+  alias Anthropix.Tool.Dispatcher
 
   @doc """
   Runs every tool_use block and returns the matching tool_result blocks, in the
   same order.
+
+  The blocking driver of `Anthropix.Tool.Dispatcher`: it starts the dispatcher
+  and then does nothing but hand it messages until it reports completion. Every
+  decision about windows, deadlines and failures belongs to the dispatcher, so
+  that a non-blocking caller can make the same ones.
   """
   @spec run([map()], [Tool.t()], keyword()) :: [map()]
   def run(tool_uses, tools, opts \\ []) do
     max_concurrency = Keyword.get(opts, :max_concurrency) || max(length(tool_uses), 1)
 
     tool_uses
-    |> Task.async_stream(&run_one(&1, tools),
-      ordered: true,
-      max_concurrency: max_concurrency,
-      timeout: :infinity
-    )
-    |> Enum.zip(tool_uses)
-    |> Enum.map(fn
-      {{:ok, result}, _tool_use} ->
-        result
-
-      # A defect in run_one/2 itself (not a tool failure — those are already
-      # caught by invoke/2 and never crash the stream worker) would otherwise
-      # surface here as a raw {:exit, reason} and blow up this map with a
-      # FunctionClauseError, taking the whole batch down with it. tool_uses is
-      # zipped in, rather than read off the crashed worker, because a crashed
-      # worker never produced a result to read an id from.
-      {{:exit, reason}, %{"id" => id}} ->
-        Logger.warning("Anthropix tool coordinator crashed: #{inspect(reason)}",
-          tool_use_id: id
-        )
-
-        error_result(id, "The tool failed")
-    end)
+    |> Dispatcher.start(tools, max_concurrency)
+    |> collect()
   end
 
-  defp run_one(%{"id" => id, "name" => name} = tool_use, tools) do
-    case Enum.find(tools, &(&1.name == name)) do
-      nil ->
-        error_result(id, "Unknown tool: #{name}")
+  # start/3 returns the same verdict shape as handle/2, because a batch of only
+  # unknown tool names finishes without spawning anything and no message would
+  # ever arrive to drive it. Match on that before entering the receive loop.
+  defp collect({:complete, results}), do: results
 
-      tool ->
-        tool_use
-        |> Map.get("input", %{})
-        |> invoke(tool)
-        |> to_result(id, tool)
-    end
-  end
+  defp collect({:continue, state}), do: collect(state)
 
-  # The stream runs with timeout: :infinity because async_stream takes one
-  # options list for the whole call and cannot vary the deadline per element.
-  # Each tool's own timeout is enforced here instead.
+  # This receive runs in the **caller's own process** — whoever called
+  # Executor.run/3, which for the agent loop is the caller of Agent.chat/3, and
+  # in phase B will be a GenServer. An unselective receive here would consume and
+  # silently discard every unrelated message that process owns for the duration
+  # of a tool batch. Stage one had no such exposure: async_stream received on its
+  # own refs, and invoke/2's blocking receive matched pinned refs inside a stream
+  # worker rather than in the caller.
   #
-  # This uses spawn_monitor rather than Task.async, deliberately. Task.async
-  # links the tool-running process to this one, so a tool whose *process*
-  # dies from something try/rescue/catch cannot intercept — an internal
-  # spawn_link, Task.async, GenServer.start_link, or any other linking
-  # client whose child crashes — takes this process down with it via that
-  # link, and from there up through the stream worker to whoever called
-  # run/3. A monitor carries none of that risk: it only ever delivers a
-  # message, never a signal that can kill us.
-  defp invoke(input, %Tool{} = tool) do
-    call_ref = make_ref()
-    parent = self()
-
-    {pid, monitor_ref} =
-      spawn_monitor(fn ->
-        outcome =
-          try do
-            {:returned, tool.function.(input)}
-          rescue
-            exception -> {:exception, exception, __STACKTRACE__}
-          catch
-            :throw, value -> {:throw, value}
-            :exit, reason -> {:exit, reason}
-          end
-
-        send(parent, {call_ref, outcome})
-      end)
-
+  # So: only this dispatcher's own ref namespace, and only :DOWN messages for
+  # monitors it holds. A caller's own monitor on the same pid carries a different
+  # monitor_ref and is left alone.
+  defp collect(%{ref: ref, monitors: monitors} = state) do
     receive do
-      {^call_ref, outcome} ->
-        Process.demonitor(monitor_ref, [:flush])
-        outcome
+      {^ref, _payload} = message ->
+        step(state, message)
 
-      # An exit the tool function cannot catch at all — the process running
-      # it was killed by a linked child's crash, or from outside, before it
-      # could reply. Nothing about the reason is safe to expose; only the
-      # fact that it happened is.
-      {:DOWN, ^monitor_ref, :process, ^pid, reason} ->
-        {:exit, reason}
-    after
-      tool.timeout ->
-        Process.exit(pid, :kill)
-
-        receive do
-          {:DOWN, ^monitor_ref, :process, ^pid, _reason} -> :ok
-        end
-
-        # A reply may have raced the kill signal and already be sitting in
-        # our mailbox. Drop it so nothing is left behind for a later receive
-        # in this process to match by accident.
-        receive do
-          {^call_ref, _outcome} -> :ok
-        after
-          0 -> :ok
-        end
-
-        {:timeout, tool.timeout}
+      {:DOWN, monitor_ref, :process, _pid, _reason} = message
+      when is_map_key(monitors, monitor_ref) ->
+        step(state, message)
     end
   end
 
-  defp to_result({:returned, {:ok, value}}, id, tool) do
-    case encode_content(value) do
-      {:ok, content} ->
-        %{"type" => "tool_result", "tool_use_id" => id, "content" => content}
+  defp step(state, message) do
+    case Dispatcher.handle(state, message) do
+      {:continue, state} ->
+        collect(state)
 
-      {:error, :not_json_encodable} ->
-        log(tool, id, "returned a value that cannot be JSON encoded", value)
-        error_result(id, "The tool returned an invalid result")
+      {:complete, results} ->
+        results
+
+      # Unreachable: `:cancelled` follows only `cancel/1` or `shutdown/1`, and
+      # this driver calls neither — it has no cancellation source at all. Matched
+      # so the impossible case names itself instead of surfacing as a
+      # CaseClauseError from a `case` the reader has to reconstruct.
+      #
+      # It raises rather than looping. Calling collect/1 on a cancelled state
+      # would re-enter the receive with nothing outstanding and no `after`,
+      # hanging the caller's process forever — strictly worse than the crash it
+      # would be avoiding.
+      {:cancelled, _state} ->
+        raise "Anthropix.Tool.Executor cannot cancel: it received a :cancelled verdict " <>
+                "from a dispatcher it never cancelled"
     end
-  end
-
-  defp to_result({:returned, {:error, reason}}, id, tool) do
-    log(tool, id, "returned an error", reason)
-    error_result(id, "The tool failed")
-  end
-
-  defp to_result({:returned, other}, id, tool) do
-    log(tool, id, "returned an invalid shape", other)
-    error_result(id, "The tool returned an invalid result")
-  end
-
-  defp to_result({:exception, exception, stacktrace}, id, tool) do
-    Logger.warning(
-      "Anthropix tool #{tool.name} raised: " <>
-        Exception.format(:error, exception, stacktrace),
-      tool: tool.name,
-      tool_use_id: id
-    )
-
-    error_result(id, "The tool raised an error: #{inspect(exception.__struct__)}")
-  end
-
-  defp to_result({:throw, value}, id, tool) do
-    log(tool, id, "threw a value", value)
-    error_result(id, "The tool threw a value")
-  end
-
-  defp to_result({:exit, reason}, id, tool) do
-    log(tool, id, "exited", reason)
-    error_result(id, "The tool exited")
-  end
-
-  defp to_result({:timeout, timeout}, id, tool) do
-    log(tool, id, "timed out", timeout)
-    error_result(id, "The tool timed out after #{timeout}ms")
-  end
-
-  defp error_result(id, content) do
-    %{"type" => "tool_result", "tool_use_id" => id, "is_error" => true, "content" => content}
-  end
-
-  # The detail stays local. Only what to_result/3 puts in the result reaches
-  # the model.
-  defp log(tool, id, what, detail) do
-    Logger.warning("Anthropix tool #{tool.name} #{what}: #{inspect(detail)}",
-      tool: tool.name,
-      tool_use_id: id
-    )
   end
 end

@@ -39,7 +39,7 @@ defmodule Anthropix.Mock do
         "cache_creation_input_tokens" => 0,
         "cache_read_input_tokens" => 0,
         "input_tokens" => 348,
-        "output_tokens" => 65
+        "output_tokens" => 61
       }
     },
     :messages_thinking => %{

@@ -2,37 +2,6 @@ defmodule Anthropix.Tool.ExecutorTest do
   use ExUnit.Case, async: true
   alias Anthropix.Tool.Executor
 
-  describe "encode_content/1" do
-    test "passes a binary through untouched" do
-      assert {:ok, "already a string"} = Executor.encode_content("already a string")
-    end
-
-    test "JSON encodes a map" do
-      assert {:ok, json} = Executor.encode_content(%{"temp" => 21})
-      assert Jason.decode!(json) == %{"temp" => 21}
-    end
-
-    test "JSON encodes lists, numbers, booleans and nil" do
-      assert {:ok, "[1,2]"} = Executor.encode_content([1, 2])
-      assert {:ok, "21"} = Executor.encode_content(21)
-      assert {:ok, "true"} = Executor.encode_content(true)
-      assert {:ok, "null"} = Executor.encode_content(nil)
-    end
-
-    test "reports a struct with no encoder as not encodable" do
-      assert {:error, :not_json_encodable} = Executor.encode_content(%URI{})
-    end
-
-    test "reports a pid as not encodable" do
-      assert {:error, :not_json_encodable} = Executor.encode_content(self())
-    end
-
-    test "rescues from exceptions during encoding" do
-      # Improper list [1 | 2] raises FunctionClauseError in Jason.encode/1
-      assert {:error, :not_json_encodable} = Executor.encode_content([1 | 2])
-    end
-  end
-
   defp tool(name, fun, opts \\ []) do
     Anthropix.Tool.new!(
       [
@@ -368,6 +337,51 @@ defmodule Anthropix.Tool.ExecutorTest do
         assert_receive {:executor_result, [result]}, 1_000
         assert result["is_error"]
       end
+    end
+  end
+
+  describe "run/3 mailbox isolation" do
+    test "leaves unrelated messages in the caller's mailbox" do
+      tools = [
+        Anthropix.Tool.new!(
+          name: "ok",
+          description: "test tool",
+          input_schema: %{"type" => "object"},
+          function: fn _ -> {:ok, "v"} end
+        )
+      ]
+
+      uses = [%{"type" => "tool_use", "id" => "toolu_1", "name" => "ok", "input" => %{}}]
+
+      send(self(), :before)
+      assert [%{"content" => "v"}] = Executor.run(uses, tools)
+      send(self(), :after)
+
+      # run/3 receives in this very process. An unselective receive would have
+      # eaten :before somewhere inside the batch.
+      assert_received :before
+      assert_received :after
+    end
+
+    test "leaves a monitor the caller owns alone" do
+      tools = [
+        Anthropix.Tool.new!(
+          name: "slow",
+          description: "test tool",
+          input_schema: %{"type" => "object"},
+          function: fn _ -> Process.sleep(30) && {:ok, "v"} end
+        )
+      ]
+
+      uses = [%{"type" => "tool_use", "id" => "toolu_1", "name" => "slow", "input" => %{}}]
+
+      # A process of the caller's own, dying while the batch runs. Its :DOWN
+      # belongs to the caller and must survive.
+      {pid, own_ref} = spawn_monitor(fn -> :ok end)
+
+      assert [%{"content" => "v"}] = Executor.run(uses, tools)
+
+      assert_received {:DOWN, ^own_ref, :process, ^pid, :normal}
     end
   end
 end
