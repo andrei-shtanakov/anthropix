@@ -99,6 +99,22 @@ defmodule Anthropix.SessionTest do
       assert_receive {:anthropix, ^pid, ^ref, {:done, %Result{}}}, 1_000
     end
 
+    test "opts are accepted and currently ignored, including an unrecognised key" do
+      # `:timeout` is the option the design reserves `opts` for, and B2 is
+      # what makes it live. Pinned here at a value (1ms) far shorter than the
+      # mock stream takes to run, plus a key the schema has never heard of,
+      # so this fails loudly the day either one stops being a no-op.
+      pid = session(:messages)
+
+      assert {:ok, ref} =
+               Session.send(pid, "Write a haiku about the sky.",
+                 timeout: 1,
+                 nonsense: :whatever
+               )
+
+      assert_receive {:anthropix, ^pid, ^ref, {:done, %Result{}}}, 1_000
+    end
+
     test "a failed request is terminal for the ref and the session survives" do
       client = Mock.client(&Mock.respond(&1, 500))
 
@@ -217,6 +233,42 @@ defmodule Anthropix.SessionTest do
       assert_receive {:anthropix, ^pid, ^ref2, {:done, %Result{}}}, 1_000
       assert Process.alive?(pid)
     end
+
+    test "a request that fails before completing any round still commits the question" do
+      # The shape the test above does not reach: a failure with no completed
+      # tool round behind it at all. The `@doc` for `send/3` says the failed
+      # question stays in history, so the next request carries two
+      # consecutive `user` turns with no assistant turn between them.
+      test_pid = self()
+
+      plug = fn conn ->
+        opts = Plug.Parsers.init(parsers: [:json], json_decoder: Jason)
+        conn = Plug.Parsers.call(conn, opts)
+        turns = length(conn.body_params["messages"])
+        send(test_pid, {:request, turns, conn.body_params["messages"]})
+
+        case turns do
+          1 -> Mock.respond(conn, 500)
+          2 -> Mock.stream(conn, :messages)
+        end
+      end
+
+      pid = Mock.client(plug) |> start_session([])
+
+      {:ok, ref1} = Session.send(pid, "This will fail.")
+      assert_receive {:request, 1, _}, 500
+      assert_receive {:anthropix, ^pid, ^ref1, {:error, %Anthropix.Agent.Error{}}}, 1_000
+
+      {:ok, ref2} = Session.send(pid, "Try again.")
+      assert_receive {:request, 2, second_request_messages}, 500
+
+      assert second_request_messages == [
+               %{"role" => "user", "content" => "This will fail."},
+               %{"role" => "user", "content" => "Try again."}
+             ]
+
+      assert_receive {:anthropix, ^pid, ^ref2, {:done, %Result{}}}, 1_000
+    end
   end
 
   describe "tool rounds" do
@@ -293,6 +345,81 @@ defmodule Anthropix.SessionTest do
 
       assert_receive {:anthropix, ^pid, ^ref, {:done, %Result{}}}, 2_000
       assert Process.alive?(pid)
+    end
+  end
+
+  describe "terminality" do
+    # Plan line 1249's exit criterion, and the spec's own testing group for
+    # it: "for every accepted ref exactly one terminal event and nothing
+    # after it, checked by draining the subscriber's mailbox." Collects every
+    # event up to and including the terminal one, then drains whatever is
+    # left in the mailbox for this ref and asserts it is empty — not merely
+    # that the terminal event arrived, which several other tests already
+    # cover.
+    defp collect_until_terminal(pid, ref, acc \\ []) do
+      receive do
+        {:anthropix, ^pid, ^ref, {:done, _} = payload} -> Enum.reverse([payload | acc])
+        {:anthropix, ^pid, ^ref, {:error, _} = payload} -> Enum.reverse([payload | acc])
+        {:anthropix, ^pid, ^ref, payload} -> collect_until_terminal(pid, ref, [payload | acc])
+      after
+        2_000 -> flunk("terminal event for #{inspect(ref)} never arrived")
+      end
+    end
+
+    defp drain_anthropix(pid, ref, acc \\ []) do
+      receive do
+        {:anthropix, ^pid, ^ref, payload} -> drain_anthropix(pid, ref, [payload | acc])
+      after
+        # Long enough that a genuinely late event — one sent after the test
+        # has already moved on — has time to land before the drain gives up.
+        100 -> Enum.reverse(acc)
+      end
+    end
+
+    defp terminal?({:done, _}), do: true
+    defp terminal?({:error, _}), do: true
+    defp terminal?(_), do: false
+
+    test "nothing follows {:done, _} for a full tool conversation" do
+      test_pid = self()
+      client = Mock.client(&Mock.stream(&1, {:agent, :weather}))
+
+      tool =
+        Anthropix.Tool.new!(
+          name: "get_weather",
+          description: "Get the weather",
+          input_schema: %{"type" => "object"},
+          function: fn _ ->
+            Kernel.send(test_pid, :tool_ran)
+            {:ok, "17 degrees and raining"}
+          end
+        )
+
+      pid = start_session(client, tools: [tool])
+
+      {:ok, ref} = Session.send(pid, "What is the weather in London?")
+      assert_receive :tool_ran, 1_000
+
+      events = collect_until_terminal(pid, ref)
+
+      assert match?({:done, %Result{}}, List.last(events))
+      refute Enum.any?(Enum.drop(events, -1), &terminal?/1)
+
+      assert drain_anthropix(pid, ref) == []
+    end
+
+    test "nothing follows {:error, _} for a request that fails outright" do
+      client = Mock.client(&Mock.respond(&1, 500))
+      pid = start_session(client, [])
+
+      {:ok, ref} = Session.send(pid, "This will fail.")
+
+      events = collect_until_terminal(pid, ref)
+
+      assert match?({:error, %Anthropix.Agent.Error{}}, List.last(events))
+      refute Enum.any?(Enum.drop(events, -1), &terminal?/1)
+
+      assert drain_anthropix(pid, ref) == []
     end
   end
 

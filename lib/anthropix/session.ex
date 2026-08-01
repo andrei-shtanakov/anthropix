@@ -135,8 +135,14 @@ defmodule Anthropix.Session do
 
   Each request builds on everything the previous one committed: on success,
   the model's final answer; on failure, every tool round that completed
-  before it failed. History never ends on an assistant turn left waiting for
+  before it failed, plus the question that failed — the request that never
+  got an answer is not discarded, so the next request may carry two `user`
+  turns in a row. History never ends on an assistant turn left waiting for
   a response.
+
+  `opts` is reserved and currently ignored — `:timeout` is the option the
+  design reserves it for, arriving in a later version. Any keyword list,
+  including unrecognised keys, is silently accepted and has no effect today.
   """
   @spec send(GenServer.server(), String.t() | [map()], keyword()) ::
           {:ok, reference()} | {:error, :busy}
