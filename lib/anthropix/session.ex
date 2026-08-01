@@ -262,14 +262,17 @@ defmodule Anthropix.Session do
   # Exposed for the idempotence test: OTP does not call terminate/2 twice, so
   # the property has to be checked against the function directly.
   #
-  # Full owner-exit cleanup under `trap_exit` is B2's. This only covers what
-  # `terminate/2` reaches without it: the request Task is linked, but an
-  # untrapped linked process ignores a `:normal` exit signal, so it survives
-  # its owner unless killed here; the tool workers are `spawn_monitor`'d,
-  # never linked at all, so nothing kills them implicitly, ever.
-  # `Task.shutdown/2` is safe to call from here because the session is the
-  # task's owner — it started the request — and safe to call on a task that
-  # has already finished, which it does not raise on.
+  # Full owner-exit cleanup under `trap_exit` is B2's. Short of that, this is
+  # reached from two places: `terminate/2` on session shutdown, and
+  # `terminate_request/2` on every request that reaches a terminal event —
+  # the latter is the one this task added, and, on this branch's trajectory,
+  # the more load-bearing of the two. Either way: the request Task is linked,
+  # but an untrapped linked process ignores a `:normal` exit signal, so it
+  # survives its owner unless killed here; the tool workers are
+  # `spawn_monitor`'d, never linked at all, so nothing kills them implicitly,
+  # ever. `Task.shutdown/2` is safe to call from here because the session is
+  # the task's owner — it started the request — and safe to call on a task
+  # that has already finished, which it does not raise on.
   @spec __release__(t()) :: t()
   def __release__(%__MODULE__{} = state) do
     if state.stream_task, do: Task.shutdown(state.stream_task, :brutal_kill)
@@ -384,6 +387,11 @@ defmodule Anthropix.Session do
   # completed rounds only: a round in flight is never folded into
   # `state.messages`, so history always ends on a user turn, never on an
   # assistant turn left waiting for a response that never came.
+  #
+  # And it is the one place a request's resources are released: `__release__/1`
+  # runs first, which is why the struct update below no longer clears
+  # `stream_task` and `dispatcher` itself — they are already nil by the time
+  # it runs.
   defp terminate_request(state, outcome) do
     state = __release__(state)
 

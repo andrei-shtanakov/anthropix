@@ -582,7 +582,8 @@ defmodule Anthropix.SessionTest do
     test "a request that fails mid tool round releases its workers" do
       # terminate_request/2 used to nil `dispatcher` without releasing it. In
       # B1 no terminal could follow a live round, so nothing leaked. B2's
-      # deadline and cancel/2 both can, and this is the shape they will use.
+      # deadline and cancel/2 will both be able to, and this is the shape
+      # they will use.
       client = Mock.client(&Mock.stream(&1, {:agent, :weather}))
       test_pid = self()
 
@@ -610,8 +611,14 @@ defmodule Anthropix.SessionTest do
       # clause nils it before a tool round ever starts. The session cannot
       # reach "live stream_task alongside a live dispatcher" through its own
       # API; this is a jig for the release path, not a scenario it supports.
-      # Task 5's cancel/2 makes this state reachable for real, through
-      # cancelling a live SSE round mid tool round.
+      # cancel/2 will make this state reachable for real, through cancelling
+      # a live SSE round mid tool round.
+      #
+      # The injected `stream_task` is consumed and nilled by `session.ex`'s
+      # result clause before `terminate_request/2` ever runs, so
+      # `__release__/1` never calls `Task.shutdown/2` on it here — this test
+      # covers the `Dispatcher.shutdown` half of release only, not the
+      # `Task.shutdown` half.
       state =
         :sys.replace_state(pid, fn state ->
           %{state | stream_task: Task.async(fn -> Process.sleep(30_000) end)}
