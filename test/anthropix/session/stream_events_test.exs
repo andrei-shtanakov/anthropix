@@ -24,6 +24,15 @@ defmodule Anthropix.Session.StreamEventsTest do
       assert {:emit, {:thinking_delta, "hmm"}} = StreamEvents.interpret(event, true)
     end
 
+    test "a delta whose payload is not a string is ignored rather than emitted" do
+      # `@type payload` promises a String.t(); a JSON `null` here would break
+      # that promise for every subscriber. The session's contract is that a
+      # delta event's payload is always a binary, so a non-binary payload is
+      # treated the same as an event with nothing readable in it.
+      assert :ignore = StreamEvents.interpret(delta("text_delta", "text", nil), false)
+      assert :ignore = StreamEvents.interpret(delta("thinking_delta", "thinking", nil), true)
+    end
+
     test "a signature delta is never a subscriber event" do
       # It belongs to the assembled response, not to the live stream: it carries
       # no readable text and a UI has nothing to do with it.

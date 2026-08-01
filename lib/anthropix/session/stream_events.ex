@@ -17,7 +17,8 @@ defmodule Anthropix.Session.StreamEvents do
   def interpret(
         %{"type" => "content_block_delta", "delta" => %{"type" => "text_delta", "text" => text}},
         _emit_thinking
-      ),
+      )
+      when is_binary(text),
       do: {:emit, {:text_delta, text}}
 
   def interpret(
@@ -26,7 +27,8 @@ defmodule Anthropix.Session.StreamEvents do
           "delta" => %{"type" => "thinking_delta", "thinking" => text}
         },
         true
-      ),
+      )
+      when is_binary(text),
       do: {:emit, {:thinking_delta, text}}
 
   # Everything else is either a lifecycle event, a delta with nothing readable
