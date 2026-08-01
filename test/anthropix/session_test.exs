@@ -643,7 +643,25 @@ defmodule Anthropix.SessionTest do
       opts = Keyword.delete(@defaults, :subscriber)
 
       {:ok, pid} = Session.start_link(client, opts)
-      on_exit(fn -> if Process.alive?(pid), do: GenServer.stop(pid) end)
+
+      # `Process.alive?/1` before `GenServer.stop/1` is a TOCTOU race: it only
+      # ever said the process was alive a moment ago. `on_exit` runs after the
+      # test process — this session's parent — has died, so the session is
+      # already on its way out, and the wider that window gets the more often
+      # the guard is true and the `stop` then finds nothing. Tolerate that one
+      # outcome instead of testing for it.
+      #
+      # `{:noproc, _}` only, never a bare `:exit`: a cleanup that swallows
+      # every exit reason would hide a genuine failure to shut down. Measured
+      # on this OTP — stopping an already-dead process exits with
+      # `{:noproc, {GenServer, :stop, [pid, :normal, :infinity]}}`.
+      on_exit(fn ->
+        try do
+          GenServer.stop(pid)
+        catch
+          :exit, {:noproc, _} -> :ok
+        end
+      end)
 
       assert {:ok, ref} = Session.send(pid, "Write a haiku about the sky.")
       assert_receive {:anthropix, ^pid, ^ref, {:done, %Result{}}}, 1_000
