@@ -485,6 +485,26 @@ The spec's signal table is the contract:
 
 Report both verbatim, restoring between them.
 
+> **Read this before building those mutations — measured on the tree at `a099d73`, not predicted.**
+> The controller reproduced both mutations on a probe stand during Task 2, and **a `{:EXIT, _, _}` message detects neither of them.** A 3-tuple cannot match `{ref, _payload}` whether or not the `ref` constraint is present, and it is not a `:DOWN`. So the owner-exit test — the very test named above as the thing that pins the narrowing — will stay **green** under both mutations as literally written, and the "stop and report" rule would fire on a false alarm.
+>
+> What actually discriminates, measured:
+> - mutation 1 is visible only to a foreign **2-tuple** (`{:probe, self()}` was used);
+> - mutation 2 is visible only to a foreign **`:DOWN`** for a monitor the dispatcher does not hold;
+> - each is invisible to the other's probe, which is the positive result: the two constraints are independent.
+>
+> The mutation that the owner-exit test *does* catch is a **full revert to B1's loose clause** — `handle_info(message, %{dispatcher: %Dispatcher{}})`, matching everything including 3-tuples. That one swallows `{:EXIT, owner, _}` and is the C2 gate proper.
+>
+> **Open question for this task's just-in-time expansion, to be answered before the RED tests are written:** whether mutations 1 and 2 can be pinned by *committed* tests at all once `trap_exit` exists, or whether only the full-revert mutation can be. As of Task 2 no committed test could distinguish loose from narrow routing, because `Dispatcher.handle/2` answers `{:continue, state}` unchanged for anything it does not recognise. Decide this explicitly — do not discover it mid-implementation, and do not weaken the constraint if the answer is "only the full revert". Record the answer either way.
+
+- [ ] **Step 5a: Convert Task 2's forward reference to the present tense**
+
+Task 2 shipped this comment above the dispatcher clauses, deliberately marked as a forward reference because neither the EXIT handling nor the test it names existed yet:
+
+> Dispatcher clauses will precede EXIT handling and must remain ownership-scoped, so that Task 4's `{:EXIT, _, _}` cannot be consumed here; the owner-exit test added there is what pins it.
+
+This task makes both halves true. Rewrite it in the present tense **and drop the mention of "Task 4"** — a production comment should describe the tree or a named near-term transition, not carry the numbering of an implementation plan that will outlive its usefulness. The routing contract itself stays.
+
 - [ ] **Step 5: Verify the supervisor path**
 
 Under `trap_exit`, a supervisor's `:shutdown` now reaches `terminate/2`. Construct it — `start_supervised!` then `stop_supervised!` — and confirm the tool workers die. Then delete B1's comment claiming they survive it, which this task makes false.
