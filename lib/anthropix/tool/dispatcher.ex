@@ -146,6 +146,34 @@ defmodule Anthropix.Tool.Dispatcher do
     end
   end
 
+  @doc """
+  Stops starting new tools and discards the queue.
+
+  Tools already running are left alone: they finish, or reach their own
+  deadline. Their timers are deliberately *not* cancelled — they are what bounds
+  the drain, and without them one hung tool would hold the caller open forever.
+  Their results are collected but never returned.
+  """
+  @spec cancel(t()) :: t()
+  def cancel(%__MODULE__{} = state), do: %{state | mode: :draining, queue: []}
+
+  @doc """
+  Kills every active worker and cancels their timers.
+
+  The hard counterpart to `cancel/1`, for when the owner is gone and there is
+  nothing left to drain for.
+  """
+  @spec shutdown(t()) :: t()
+  def shutdown(%__MODULE__{} = state) do
+    Enum.each(state.active, fn {_ref, entry} ->
+      cancel_timer(entry.timer_ref)
+      Process.demonitor(entry.monitor_ref, [:flush])
+      Process.exit(entry.pid, :kill)
+    end)
+
+    %{state | active: %{}, queue: [], mode: :draining}
+  end
+
   defp fill(%__MODULE__{mode: :draining} = state), do: state
 
   defp fill(%__MODULE__{} = state) do

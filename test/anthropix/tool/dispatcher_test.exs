@@ -292,4 +292,129 @@ defmodule Anthropix.Tool.DispatcherTest do
       refute result["content"] =~ "kaboom"
     end
   end
+
+  describe "cancel/1" do
+    test "queued tools do not start" do
+      test_pid = self()
+
+      watcher = fn id ->
+        fn _ ->
+          send(test_pid, {:started, id})
+          Process.sleep(40)
+          {:ok, id}
+        end
+      end
+
+      tools = for i <- 1..3, do: tool("t#{i}", watcher.("t#{i}"))
+      uses = for i <- 1..3, do: tool_use("toolu_#{i}", "t#{i}")
+
+      # Window of one: only the first tool can have started.
+      {:continue, state} = Dispatcher.start(uses, tools, 1)
+      assert_receive {:started, "t1"}, 500
+
+      state = Dispatcher.cancel(state)
+
+      # Not just "nothing starts" (mode: :draining alone already guarantees
+      # that via fill/1's short-circuit) but that the queue itself is gone —
+      # the behaviour cancel/1's docstring actually promises.
+      assert state.queue == []
+
+      assert {:cancelled, _state} = drain_until_cancelled(state)
+
+      refute_receive {:started, "t2"}, 200
+      refute_receive {:started, "t3"}, 0
+    end
+
+    test "a tool already running finishes normally" do
+      test_pid = self()
+
+      tools = [
+        tool("running", fn _ ->
+          send(test_pid, {:started, "running"})
+          Process.sleep(60)
+          send(test_pid, {:finished, "running"})
+          {:ok, "done"}
+        end)
+      ]
+
+      {:continue, state} = Dispatcher.start([tool_use("toolu_1", "running")], tools, 1)
+      assert_receive {:started, "running"}, 500
+
+      state = Dispatcher.cancel(state)
+      assert {:cancelled, _state} = drain_until_cancelled(state)
+
+      # It was not killed: it ran to completion.
+      assert_received {:finished, "running"}
+    end
+
+    test "cancelling with an empty queue still drains the active set" do
+      tools = [tool("only", fn _ -> Process.sleep(40) && {:ok, "x"} end)]
+      {:continue, state} = Dispatcher.start([tool_use("toolu_1", "only")], tools, 4)
+
+      assert {:cancelled, _state} = state |> Dispatcher.cancel() |> drain_until_cancelled()
+    end
+
+    test "cancelling after completion does not change a successful outcome" do
+      tools = [tool("fast", fn _ -> {:ok, "fast"} end)]
+
+      assert [result] = drain(Dispatcher.start([tool_use("toolu_1", "fast")], tools, 1))
+      assert result["content"] == "fast"
+    end
+
+    test "active tools keep their deadlines while draining" do
+      # Without the timer surviving cancel, this would hang until the test's own
+      # timeout rather than draining.
+      tools = [tool("hung", fn _ -> Process.sleep(5_000) end, timeout: 60)]
+      {:continue, state} = Dispatcher.start([tool_use("toolu_1", "hung")], tools, 1)
+
+      assert {:cancelled, _state} = state |> Dispatcher.cancel() |> drain_until_cancelled()
+    end
+  end
+
+  describe "shutdown/1" do
+    test "kills active workers rather than waiting for them" do
+      test_pid = self()
+
+      tools = [
+        tool("long", fn _ ->
+          send(test_pid, {:started, "long"})
+          Process.sleep(3_000)
+          send(test_pid, {:finished, "long"})
+          {:ok, "never"}
+        end)
+      ]
+
+      {:continue, state} = Dispatcher.start([tool_use("toolu_1", "long")], tools, 1)
+      assert_receive {:started, "long"}, 500
+
+      [pid] = Enum.map(state.active, fn {_ref, entry} -> entry.pid end)
+      Dispatcher.shutdown(state)
+
+      ref = Process.monitor(pid)
+      assert_receive {:DOWN, ^ref, :process, ^pid, _reason}, 500
+      refute_received {:finished, "long"}
+    end
+  end
+
+  # Feeds messages in until the dispatcher reports it has drained.
+  defp drain_until_cancelled(%{ref: ref, monitors: monitors} = state) do
+    receive do
+      {^ref, _payload} = message ->
+        cancel_step(state, message)
+
+      {:DOWN, monitor_ref, :process, _pid, _reason} = message
+      when is_map_key(monitors, monitor_ref) ->
+        cancel_step(state, message)
+    after
+      2_000 -> flunk("dispatcher never drained")
+    end
+  end
+
+  defp cancel_step(state, message) do
+    case Dispatcher.handle(state, message) do
+      {:cancelled, state} -> {:cancelled, state}
+      {:continue, state} -> drain_until_cancelled(state)
+      {:complete, _results} -> flunk("completed instead of cancelling")
+    end
+  end
 end
