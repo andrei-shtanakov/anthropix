@@ -223,16 +223,17 @@ Run: `mix test test/anthropix/tool/dispatcher_test.exs`
 
 Expected: FAIL — `function Anthropix.Tool.Dispatcher.drain/1 is undefined`.
 
-- [ ] **Step 3: Add `drain/1` and `skipped/1`**
+- [ ] **Step 3: Add `drain/1`**
 
 ```elixir
   @doc """
   Stops starting new work while keeping the queue.
 
   The difference from `cancel/1` is the queue. `cancel/1` clears it, because a
-  cancelled request has nothing to report. A deadline does: the caller is owed
-  an answer about which tools never ran, and `skipped/1` is where that answer
-  comes from.
+  cancelled request has nothing to report. A deadline may: the tools that never
+  started are a fact about the request, and discarding them discards the only
+  record of it. Whether that record surfaces anywhere is the deadline's decision
+  to make, not this function's.
 
   Keeping the queue is also what makes `fill/1`'s `:draining` clause
   load-bearing. Before this function existed, both paths into `:draining`
@@ -546,7 +547,7 @@ Driven by controlled messages and constructed mailboxes, never by real delays. E
 ## B2 exit criteria
 
 - [ ] C1 discharged: deleting `fill/1`'s `:draining` clause fails a named test
-- [ ] C2 discharged: a foreign message and an `{:EXIT, _, _}` reach the catch-all, not the dispatcher
+- [ ] C2 discharged **by a committed test, not a one-time demonstration**: dropping the `%Dispatcher{ref: ref}` constraint fails a lifecycle test, and dropping the `is_map_key(monitors, _)` guard fails one too. If either mutation leaves the suite green, C2 is not discharged.
 - [ ] C3 discharged: every terminal routes through `__release__/1`, both halves mutation-proved
 - [ ] Exactly one terminal event per accepted ref across all three terminals, with nothing after it
 - [ ] Owner death kills the stream task **and** the tool workers, from `:normal` and abnormal reasons alike
