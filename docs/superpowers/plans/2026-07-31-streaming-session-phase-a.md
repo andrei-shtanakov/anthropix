@@ -1421,7 +1421,11 @@ defmodule Anthropix.Tool.Executor do
   """
   @spec run([map()], [Tool.t()], keyword()) :: [map()]
   def run(tool_uses, tools, opts \\ []) do
-    max_concurrency = Keyword.get(opts, :max_concurrency, max(length(tool_uses), 1))
+    # Keep the `||` form. `Keyword.get/3`'s default fires only on an *absent*
+    # key, and Loop.classify/4 always passes `max_concurrency:` explicitly —
+    # nil when unset — so the three-argument form would hand `nil` straight to
+    # fill/1 and raise.
+    max_concurrency = Keyword.get(opts, :max_concurrency) || max(length(tool_uses), 1)
 
     tool_uses
     |> Dispatcher.start(tools, max_concurrency)
@@ -1470,7 +1474,7 @@ defmodule Anthropix.Tool.Executor do
 end
 ```
 
-Note the change from `Keyword.get(opts, :max_concurrency) || ...` to the three-argument default: this closes the deferred item where `max_concurrency: 0` passed through as truthy.
+The `max_concurrency: 0` item deferred from stage one stays open, and the plan was wrong about it. Neither form closes it: `0 || default` is `0` because only `nil` and `false` are falsy in Elixir, and `Keyword.get(opts, :key, default)` also returns `0` for a present zero. The two forms differ only on an explicit `nil`, which is the case `Loop` actually exercises. Closing that item needs a guard on `start/3`, not a different accessor — and it is unreachable through the façade, whose schema validates `{:or, [:pos_integer, {:in, [nil]}]}`.
 
 - [ ] **Step 2: RED — pin that `run/3` leaves the caller's mailbox alone**
 
