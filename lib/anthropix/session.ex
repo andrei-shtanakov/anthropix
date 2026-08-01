@@ -248,14 +248,14 @@ defmodule Anthropix.Session do
   # Exposed for the idempotence test: OTP does not call terminate/2 twice, so
   # the property has to be checked against the function directly.
   #
-  # Full owner-exit cleanup under `trap_exit` is B2's. This only covers the
-  # ordinary-stop floor `terminate/2` already reaches without it: the request
-  # Task is linked, but an untrapped linked process ignores a `:normal` exit
-  # signal, so it survives its owner unless killed here; the tool workers are
-  # `spawn_monitor`'d, never linked at all, so nothing kills them implicitly,
-  # ever. `Task.shutdown/2` is safe to call from here because the session is
-  # the task's owner — it started the request — and safe to call on a task
-  # that has already finished, which it does not raise on.
+  # Full owner-exit cleanup under `trap_exit` is B2's. This only covers what
+  # `terminate/2` reaches without it: the request Task is linked, but an
+  # untrapped linked process ignores a `:normal` exit signal, so it survives
+  # its owner unless killed here; the tool workers are `spawn_monitor`'d,
+  # never linked at all, so nothing kills them implicitly, ever.
+  # `Task.shutdown/2` is safe to call from here because the session is the
+  # task's owner — it started the request — and safe to call on a task that
+  # has already finished, which it does not raise on.
   @spec __release__(t()) :: t()
   def __release__(%__MODULE__{} = state) do
     if state.stream_task, do: Task.shutdown(state.stream_task, :brutal_kill)
@@ -263,6 +263,14 @@ defmodule Anthropix.Session do
     %{state | stream_task: nil, dispatcher: nil}
   end
 
+  # `terminate/2` is reached by `GenServer.stop/1`, which drives termination
+  # through a `sys` message rather than an exit signal. It is **not** reached
+  # by a supervisor's `:shutdown`, by an owner crash, or by `:kill` — all of
+  # those are untrapped exit signals, and this session does not trap them. On
+  # those paths the linked stream Task still dies with the session, but the
+  # `spawn_monitor`'d tool workers survive: a session in a supervision tree,
+  # stopped by its supervisor mid tool round, leaves its workers running.
+  # Closing that gap is B2's, under `trap_exit`.
   @impl true
   def terminate(_reason, state) do
     __release__(state)
