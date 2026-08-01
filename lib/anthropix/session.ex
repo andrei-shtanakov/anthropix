@@ -385,6 +385,8 @@ defmodule Anthropix.Session do
   # `state.messages`, so history always ends on a user turn, never on an
   # assistant turn left waiting for a response that never came.
   defp terminate_request(state, outcome) do
+    state = __release__(state)
+
     {payload, history} =
       case outcome do
         {:done, %Result{} = result} -> {{:done, result}, result.messages}
@@ -397,8 +399,6 @@ defmodule Anthropix.Session do
      %{
        state
        | ref: nil,
-         stream_task: nil,
-         dispatcher: nil,
          machine: Machine.init(history, state.machine.params, state.machine_opts)
      }}
   end

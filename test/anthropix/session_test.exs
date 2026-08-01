@@ -578,6 +578,52 @@ defmodule Anthropix.SessionTest do
     end
   end
 
+  describe "terminal release" do
+    test "a request that fails mid tool round releases its workers" do
+      # terminate_request/2 used to nil `dispatcher` without releasing it. In
+      # B1 no terminal could follow a live round, so nothing leaked. B2's
+      # deadline and cancel/2 both can, and this is the shape they will use.
+      client = Mock.client(&Mock.stream(&1, {:agent, :weather}))
+      test_pid = self()
+
+      slow =
+        Anthropix.Tool.new!(
+          name: "get_weather",
+          description: "Get the weather",
+          input_schema: %{"type" => "object"},
+          function: fn _ ->
+            Kernel.send(test_pid, {:worker, self()})
+            Process.sleep(30_000)
+            {:ok, "never"}
+          end,
+          timeout: 60_000
+        )
+
+      pid = start_session(client, tools: [slow])
+
+      {:ok, ref} = Session.send(pid, "What is the weather in London?")
+      assert_receive {:worker, worker_pid}, 2_000
+      worker_ref = Process.monitor(worker_pid)
+
+      # A dispatcher is live here (the worker above is still running), and
+      # `stream_task` is always `nil` whenever that's true — the result
+      # clause nils it before a tool round ever starts. The session cannot
+      # reach "live stream_task alongside a live dispatcher" through its own
+      # API; this is a jig for the release path, not a scenario it supports.
+      # Task 5's cancel/2 makes this state reachable for real, through
+      # cancelling a live SSE round mid tool round.
+      state =
+        :sys.replace_state(pid, fn state ->
+          %{state | stream_task: Task.async(fn -> Process.sleep(30_000) end)}
+        end)
+
+      Kernel.send(pid, {state.stream_task.ref, {:error, :boom}})
+
+      assert_receive {:anthropix, ^pid, ^ref, {:error, %Anthropix.Agent.Error{}}}, 1_000
+      assert_receive {:DOWN, ^worker_ref, :process, ^worker_pid, _}, 1_000
+    end
+  end
+
   describe "subscriber default" do
     test "without an explicit :subscriber, events reach the process that started the session" do
       # Deliberately bypasses `start_session/2`, which always merges
