@@ -808,39 +808,81 @@ Append to `test/anthropix/tool/dispatcher_test.exs`:
     end
 
     test "a reply that beats its deadline wins over the timeout" do
-      # The mirror of the test above: same three messages, first two swapped.
-      tools = [tool("racer", fn _ -> {:ok, "in time"} end, timeout: 20)]
+      # The mirror of the late-reply test: same three messages, first two
+      # swapped. A second, still-running tool keeps the batch at {:continue,
+      # _} once the racer settles, so the post-drop state is observable. With
+      # only the racer in flight, its own outcome would finish the whole
+      # batch and collapse handle/2's return to {:complete, results} — which
+      # carries no state — leaving no way to feed it the stale messages below
+      # and actually exercise the lookup-miss branch they are meant to prove.
+      tools = [
+        tool("racer", fn _ -> {:ok, "in time"} end, timeout: 20),
+        tool("pending", fn _ -> Process.sleep(5_000) end)
+      ]
 
-      assert {:continue, state} = Dispatcher.start([tool_use("toolu_1", "racer")], tools, 1)
-      assert [pid] = Map.keys(state.active)
+      uses = [tool_use("toolu_racer", "racer"), tool_use("toolu_pending", "pending")]
+
+      assert {:continue, state} = Dispatcher.start(uses, tools, 2)
       ref = state.ref
-      monitor_ref = state.active[pid].monitor_ref
+
+      {pid, entry} =
+        Enum.find(state.active, fn {_pid, entry} -> entry.tool_use["id"] == "toolu_racer" end)
+
+      monitor_ref = entry.monitor_ref
 
       outcome = {:returned, {:ok, "in time"}}
-      assert {:complete, [result]} = Dispatcher.handle(state, {ref, {pid, {:outcome, outcome}}})
-      assert result["content"] == "in time"
+      assert {:continue, state} = Dispatcher.handle(state, {ref, {pid, {:outcome, outcome}}})
+      assert state.results[entry.index]["content"] == "in time"
+      refute Map.has_key?(state.active, pid)
 
-      # The now-stale timeout and :DOWN are ignored: their entry is gone.
-      assert {:complete, _} = Dispatcher.handle(state, {ref, {:tool_timeout, pid}})
-      assert {:complete, _} = Dispatcher.handle(state, {:DOWN, monitor_ref, :process, pid, :normal})
+      # The now-stale timeout is a lookup miss — the entry is genuinely gone
+      # from `active` — and leaves the state untouched.
+      assert {:continue, ^state} = Dispatcher.handle(state, {ref, {:tool_timeout, pid}})
+
+      # The stale :DOWN is a lookup miss too. Its state is not pinned against
+      # the original: handle_down/4 always clears the now-dead monitor_ref
+      # from `monitors` as routine bookkeeping, so that map legitimately
+      # changes. What must not change is `active` and the already-recorded
+      # result — the entry itself is not resurrected or reprocessed.
+      assert {:continue, after_down} =
+               Dispatcher.handle(state, {:DOWN, monitor_ref, :process, pid, :normal})
+
+      assert after_down.active == state.active
+      assert after_down.results == state.results
+      refute Map.has_key?(after_down.monitors, monitor_ref)
     end
 
     test "a message for an entry that has already settled is ignored" do
       # This is what replaces stage one's explicit mailbox flush: a lookup miss
       # rather than a timing-sensitive receive ... after 0.
-      tools = [tool("done", fn _ -> {:ok, "v"} end)]
+      #
+      # A second, still-running tool keeps the batch at {:continue, _} once
+      # "done" settles, so the duplicate outcome below lands on a state where
+      # the pid is truly absent from `active`. Without it, the single tool's
+      # own outcome would already complete the batch, and replaying the same
+      # deterministic outcome against the pre-drop state would reprocess the
+      # entry from scratch and land on an identical result by coincidence —
+      # proving nothing about the lookup-miss path this test is named for.
+      tools = [
+        tool("done", fn _ -> {:ok, "v"} end),
+        tool("pending", fn _ -> Process.sleep(5_000) end)
+      ]
 
-      assert {:continue, state} = Dispatcher.start([tool_use("toolu_1", "done")], tools, 1)
-      assert [pid] = Map.keys(state.active)
+      uses = [tool_use("toolu_done", "done"), tool_use("toolu_pending", "pending")]
+
+      assert {:continue, state} = Dispatcher.start(uses, tools, 2)
       ref = state.ref
 
-      outcome = {:returned, {:ok, "v"}}
-      assert {:complete, [result]} = Dispatcher.handle(state, {ref, {pid, {:outcome, outcome}}})
-      assert result["content"] == "v"
+      {pid, _entry} =
+        Enum.find(state.active, fn {_pid, entry} -> entry.tool_use["id"] == "toolu_done" end)
 
-      # A duplicate outcome for the same, now-absent, pid changes nothing.
-      assert {:complete, [^result]} =
-               Dispatcher.handle(state, {ref, {pid, {:outcome, outcome}}})
+      outcome = {:returned, {:ok, "v"}}
+      assert {:continue, state} = Dispatcher.handle(state, {ref, {pid, {:outcome, outcome}}})
+      refute Map.has_key?(state.active, pid)
+
+      # A duplicate outcome for the same, now-absent, pid is a lookup miss
+      # and changes nothing.
+      assert {:continue, ^state} = Dispatcher.handle(state, {ref, {pid, {:outcome, outcome}}})
     end
 
     test "no stacktrace reaches the content" do
@@ -904,7 +946,8 @@ defmodule Anthropix.Tool.Dispatcher do
   # results are all error results and no message will ever arrive. A bare state
   # return would leave the driver waiting forever for a message nothing sends.
   @spec start([map()], [Tool.t()], pos_integer()) :: {:continue, t()} | {:complete, [map()]}
-  def start(tool_uses, tools, max_concurrency) do
+  def start(tool_uses, tools, max_concurrency)
+      when is_integer(max_concurrency) and max_concurrency > 0 do
     queue = Enum.with_index(tool_uses, fn use, index -> {index, use} end)
 
     %__MODULE__{
@@ -915,6 +958,17 @@ defmodule Anthropix.Tool.Dispatcher do
     }
     |> fill()
     |> settle()
+  end
+
+  # A window of zero or less dispatches nothing and leaves the queue intact: a
+  # {:continue, _} for a batch no message will ever arrive for. Unreachable
+  # through the public API, but this is the dispatcher's own boundary and phase
+  # B's Session computes its own window. Stage one raised ArgumentError from
+  # async_stream on the same input; a silent deadlock is much the worse of the
+  # two, so it keeps raising.
+  def start(_tool_uses, _tools, max_concurrency) do
+    raise ArgumentError,
+          "max_concurrency must be a positive integer, got: #{inspect(max_concurrency)}"
   end
 
   @doc """
@@ -955,8 +1009,7 @@ defmodule Anthropix.Tool.Dispatcher do
         settle(state)
 
       {:ok, entry} ->
-        cancel_timer(entry.timer_ref)
-        Process.demonitor(entry.monitor_ref, [:flush])
+        cancel_timer(state, entry)
 
         state
         |> put_result(entry, outcome)
@@ -997,7 +1050,7 @@ defmodule Anthropix.Tool.Dispatcher do
         state |> drop(pid) |> fill() |> settle()
 
       {:ok, entry} ->
-        cancel_timer(entry.timer_ref)
+        cancel_timer(state, entry)
 
         state
         |> put_result(entry, {:exit, reason})
@@ -1074,10 +1127,46 @@ defmodule Anthropix.Tool.Dispatcher do
     %{state | results: Map.put(state.results, entry.index, result)}
   end
 
-  defp drop(state, ref), do: %{state | active: Map.delete(state.active, ref)}
+  # Clears the entry from **both** maps, and gives up its monitor. `monitors` is
+  # what a driver's selective receive asks "am I still watching anyone", so an
+  # entry left behind after its outcome would make that guard lie. Safe here
+  # because drop/2 is never reached while a :DOWN is still wanted: the timeout
+  # path keeps its entry, and its armed monitor, until handle_down/4 absorbs the
+  # :DOWN.
+  defp drop(state, pid) do
+    case Map.pop(state.active, pid) do
+      {nil, active} ->
+        %{state | active: active}
 
-  defp cancel_timer(nil), do: :ok
-  defp cancel_timer(ref), do: Process.cancel_timer(ref)
+      {entry, active} ->
+        Process.demonitor(entry.monitor_ref, [:flush])
+        %{state | active: active, monitors: Map.delete(state.monitors, entry.monitor_ref)}
+    end
+  end
+
+  # Process.cancel_timer/1 returns false when the timer has already fired: the
+  # {ref, {:tool_timeout, pid}} is already in the driver's mailbox. If this was
+  # the last active entry the driver's next verdict is terminal and it stops
+  # receiving, leaving a message that — ref being unique to this dispatcher —
+  # nothing can ever match. Harmless in a blocking driver, fatal in a GenServer
+  # whose handle_info/2 has no catch-all. Take it back out here rather than
+  # requiring every driver to tolerate it.
+  defp cancel_timer(%__MODULE__{}, %{timer_ref: nil}), do: :ok
+
+  defp cancel_timer(%__MODULE__{ref: ref}, %{timer_ref: timer_ref, pid: pid}) do
+    case Process.cancel_timer(timer_ref) do
+      false -> flush_timeout(ref, pid)
+      _remaining_ms -> :ok
+    end
+  end
+
+  defp flush_timeout(ref, pid) do
+    receive do
+      {^ref, {:tool_timeout, ^pid}} -> :ok
+    after
+      0 -> :ok
+    end
+  end
 
   defp run_tool(tool, input) do
     try do
@@ -1201,7 +1290,9 @@ git commit -m "extract tool execution into a non-blocking dispatcher"
 **Interfaces:**
 - Produces: `Dispatcher.cancel/1`, `Dispatcher.shutdown/1`
 
-`cancel/1` is graceful: the queue is discarded, nothing new starts, already-running tools finish or hit their own deadline, and their results are not passed on. `shutdown/1` is hard: timers cancelled, workers killed.
+`cancel/1` is graceful: the queue is discarded, nothing new starts, already-running tools finish or hit their own deadline, and their results are not passed on. `shutdown/1` is hard: timers cancelled, monitors dropped, workers killed.
+
+`cancel/1` returns a verdict — `{:continue, state} | {:cancelled, state}` — not a bare state, for the same reason `start/3` does: with no worker still active the drain is over the moment it is asked for, and no message will arrive to tell the driver so. Every dispatcher operation a driver calls returns a transition it must handle, and no driver should have to read `state.active` to work out which one it got. `shutdown/1` is terminal and returns a bare state.
 
 **Before you add anything to the `{ref, payload}` namespace, note that `handle_payload/2` has no catch-all.** The public `handle/2` catch-all no longer covers payloads inside the envelope, so an unrecognised payload raises `FunctionClauseError` in the driver's process rather than being ignored. That is unreachable while only two payload shapes exist, but this task is where a third could arrive. If you add one, either give `handle_payload/2` a trailing clause or be certain every payload you send has a matching one.
 
@@ -1231,7 +1322,7 @@ Append to `test/anthropix/tool/dispatcher_test.exs`:
       {:continue, state} = Dispatcher.start(uses, tools, 1)
       assert_receive {:started, "t1"}, 500
 
-      state = Dispatcher.cancel(state)
+      assert {:continue, state} = Dispatcher.cancel(state)
       assert {:cancelled, _state} = drain_until_cancelled(state)
 
       refute_receive {:started, "t2"}, 200
@@ -1253,7 +1344,7 @@ Append to `test/anthropix/tool/dispatcher_test.exs`:
       {:continue, state} = Dispatcher.start([tool_use("toolu_1", "running")], tools, 1)
       assert_receive {:started, "running"}, 500
 
-      state = Dispatcher.cancel(state)
+      assert {:continue, state} = Dispatcher.cancel(state)
       assert {:cancelled, _state} = drain_until_cancelled(state)
 
       # It was not killed: it ran to completion.
@@ -1264,10 +1355,43 @@ Append to `test/anthropix/tool/dispatcher_test.exs`:
       tools = [tool("only", fn _ -> Process.sleep(40) && {:ok, "x"} end)]
       {:continue, state} = Dispatcher.start([tool_use("toolu_1", "only")], tools, 4)
 
-      assert {:cancelled, _state} = state |> Dispatcher.cancel() |> drain_until_cancelled()
+      assert {:continue, state} = Dispatcher.cancel(state)
+      assert {:cancelled, _state} = drain_until_cancelled(state)
     end
 
-    test "cancelling after completion does not change a successful outcome" do
+    test "with workers still running the verdict is :continue" do
+      # The driver is told to keep feeding messages in, and learns it from the
+      # verdict rather than by reading state.active for itself.
+      tools = [tool("running", fn _ -> Process.sleep(40) && {:ok, "x"} end)]
+      {:continue, state} = Dispatcher.start([tool_use("toolu_1", "running")], tools, 1)
+
+      assert {:continue, draining} = Dispatcher.cancel(state)
+      assert draining.mode == :draining
+      assert map_size(draining.active) == 1
+    end
+
+    test "with nothing left running the verdict is :cancelled immediately" do
+      # The reachable route to an empty active set is the second call: cancel,
+      # drain, then cancel again — what a Session does when a subscriber races a
+      # terminal event, since cancellation is meant to be idempotent. Nothing is
+      # running, so no message will ever arrive to tell the driver the drain is
+      # over; the verdict has to. A bare state would leave it waiting for one.
+      tools = [tool("only", fn _ -> {:ok, "x"} end)]
+
+      {:continue, state} = Dispatcher.start([tool_use("toolu_1", "only")], tools, 1)
+
+      assert {:continue, state} = Dispatcher.cancel(state)
+      assert {:cancelled, drained} = drain_until_cancelled(state)
+      assert map_size(drained.active) == 0
+
+      assert {:cancelled, ^drained} = Dispatcher.cancel(drained)
+    end
+
+    test "a batch that completes normally is undisturbed by the draining machinery" do
+      # Deliberately does not call cancel/1, and cannot: a completed batch
+      # returns {:complete, results} and carries no state to cancel. It is the
+      # baseline the tests above are read against — adding cancellation did not
+      # change what an uncancelled batch returns.
       tools = [tool("fast", fn _ -> {:ok, "fast"} end)]
 
       assert [result] = drain(Dispatcher.start([tool_use("toolu_1", "fast")], tools, 1))
@@ -1280,7 +1404,8 @@ Append to `test/anthropix/tool/dispatcher_test.exs`:
       tools = [tool("hung", fn _ -> Process.sleep(5_000) end, timeout: 60)]
       {:continue, state} = Dispatcher.start([tool_use("toolu_1", "hung")], tools, 1)
 
-      assert {:cancelled, _state} = state |> Dispatcher.cancel() |> drain_until_cancelled()
+      assert {:continue, state} = Dispatcher.cancel(state)
+      assert {:cancelled, _state} = drain_until_cancelled(state)
     end
   end
 
@@ -1306,6 +1431,39 @@ Append to `test/anthropix/tool/dispatcher_test.exs`:
       ref = Process.monitor(pid)
       assert_receive {:DOWN, ^ref, :process, ^pid, _reason}, 500
       refute_received {:finished, "long"}
+    end
+
+    test "no timeout message survives the shutdown" do
+      # Killing the worker is not enough on its own: its timer is still armed,
+      # and would fire into the mailbox of a driver that has stopped listening.
+      tools = [tool("hung", fn _ -> Process.sleep(5_000) end, timeout: 50)]
+      {:continue, state} = Dispatcher.start([tool_use("toolu_1", "hung")], tools, 1)
+      ref = state.ref
+
+      state = Dispatcher.shutdown(state)
+      assert state.active == %{}
+
+      # Well past the 50ms deadline the timer would have fired at.
+      refute_receive {^ref, {:tool_timeout, _pid}}, 200
+    end
+
+    test "no :DOWN for a killed worker reaches the driver" do
+      # The kill it performs would otherwise deliver a :DOWN into the mailbox of
+      # a driver with nothing left to match it against. The monitor has to go
+      # with the worker, and the state has to stop claiming to watch it.
+      tools = [tool("hung", fn _ -> Process.sleep(5_000) end, timeout: 5_000)]
+      {:continue, state} = Dispatcher.start([tool_use("toolu_1", "hung")], tools, 1)
+
+      [entry] = Map.values(state.active)
+      %{pid: pid, monitor_ref: monitor_ref} = entry
+
+      state = Dispatcher.shutdown(state)
+      assert state.monitors == %{}
+
+      own_ref = Process.monitor(pid)
+      assert_receive {:DOWN, ^own_ref, :process, ^pid, _reason}, 500
+
+      refute_receive {:DOWN, ^monitor_ref, :process, ^pid, _reason}, 200
     end
   end
 
@@ -1335,7 +1493,7 @@ Append to `test/anthropix/tool/dispatcher_test.exs`:
 - [ ] **Step 2: Run the tests and watch them fail**
 
 Run: `mix test test/anthropix/tool/dispatcher_test.exs`
-Expected: the six new tests FAIL with `function Anthropix.Tool.Dispatcher.cancel/1 is undefined` and the same for `shutdown/1`. The fourteen from task 4 keep passing.
+Expected: the ten new tests FAIL with `function Anthropix.Tool.Dispatcher.cancel/1 is undefined` and the same for `shutdown/1`. The fourteen from task 4 keep passing.
 
 - [ ] **Step 3: GREEN — add the two functions**
 
@@ -1349,32 +1507,47 @@ Add to `lib/anthropix/tool/dispatcher.ex`:
   deadline. Their timers are deliberately *not* cancelled — they are what bounds
   the drain, and without them one hung tool would hold the caller open forever.
   Their results are collected but never returned.
+
+  Returns a verdict rather than a bare state, for the same reason `start/3`
+  does: cancelling a batch whose workers have all already finished is done the
+  moment it is asked for, and no message will arrive to tell the driver so. A
+  driver handles the two the same way it handles `handle/2`'s — `{:continue, _}`
+  means keep feeding messages in, `{:cancelled, _}` means the drain is over —
+  and never has to read `active` to find out which it got.
   """
-  @spec cancel(t()) :: t()
-  def cancel(%__MODULE__{} = state), do: %{state | mode: :draining, queue: []}
+  @spec cancel(t()) :: {:continue, t()} | {:cancelled, t()}
+  def cancel(%__MODULE__{} = state), do: settle(%{state | mode: :draining, queue: []})
 
   @doc """
-  Kills every active worker and cancels their timers.
+  Kills every active worker, cancels their timers and drops their monitors.
 
   The hard counterpart to `cancel/1`, for when the owner is gone and there is
-  nothing left to drain for.
+  nothing left to drain for. Nothing is left behind to arrive later: no verdict
+  is returned because there is nothing further to drive.
   """
   @spec shutdown(t()) :: t()
   def shutdown(%__MODULE__{} = state) do
-    Enum.each(state.active, fn {_ref, entry} ->
-      cancel_timer(entry.timer_ref)
-      Process.demonitor(entry.monitor_ref, [:flush])
-      Process.exit(entry.pid, :kill)
-    end)
+    state =
+      Enum.reduce(state.active, state, fn {pid, entry}, state ->
+        cancel_timer(state, entry)
+        state = drop(state, pid)
+        Process.exit(entry.pid, :kill)
+        state
+      end)
 
-    %{state | active: %{}, queue: [], mode: :draining}
+    %{state | queue: [], mode: :draining}
   end
 ```
+
+`drop/2` is what clears the entry from `active` **and** `monitors` and demonitors with
+`[:flush]`, so `shutdown/1` goes through it rather than emptying `active` by hand — a
+`monitors` map still naming a killed worker is a driver's selective receive being told it
+is watching someone who is gone.
 
 - [ ] **Step 4: Run the tests and watch them pass**
 
 Run: `mix test test/anthropix/tool/dispatcher_test.exs`
-Expected: PASS, 20 tests.
+Expected: PASS, 24 tests.
 
 - [ ] **Step 5: Verify the whole suite and a clean build**
 
@@ -1463,12 +1636,24 @@ defmodule Anthropix.Tool.Executor do
 
   defp step(state, message) do
     case Dispatcher.handle(state, message) do
-      {:continue, state} -> collect(state)
-      {:complete, results} -> results
-      # The synchronous path has no cancellation source, so this is
-      # unreachable — matched rather than left to raise, because a
-      # FunctionClauseError here would take the caller's whole batch down.
-      {:cancelled, state} -> collect(state)
+      {:continue, state} ->
+        collect(state)
+
+      {:complete, results} ->
+        results
+
+      # Unreachable: :cancelled follows only cancel/1 or shutdown/1, and this
+      # driver calls neither — it has no cancellation source at all. Matched so
+      # the impossible case names itself instead of surfacing as a
+      # CaseClauseError from a case the reader has to reconstruct.
+      #
+      # It raises rather than looping. Calling collect/1 on a cancelled state
+      # would re-enter the receive with nothing outstanding and no `after`,
+      # hanging the caller's process forever — strictly worse than the crash it
+      # would be avoiding.
+      {:cancelled, _state} ->
+        raise "Anthropix.Tool.Executor cannot cancel: it received a :cancelled verdict " <>
+                "from a dispatcher it never cancelled"
     end
   end
 end
@@ -1600,9 +1785,9 @@ Revert and confirm green.
 In `lib/anthropix/tool/dispatcher.ex`, delete the `fill(%__MODULE__{mode: :draining} = state), do: state` clause so draining refills the window.
 
 Run: `mix test`
-Expected: "queued tools do not start" fails.
+Expected: **the suite stays green** — and that is the finding, not a failure of the gate. The clause is redundant by construction: both paths into `:draining`, `cancel/1` and `shutdown/1`, clear the queue themselves, so `fill/1` can never be reached in that mode with anything to dispatch, and the `cond` takes its `queue == []` branch instead. No test can pin it while that holds.
 
-Revert and confirm green.
+Keep the clause and record why in a comment beside it. "Nothing further is started" is the promise `cancel/1` makes to its caller, not an accident of how the queue happens to be emptied; the clause becomes load-bearing the moment a third path into `:draining` appears or one of the two stops clearing the queue. A future reader must not delete it as dead code, nor assume a test protects it.
 
 - [ ] **Step 4: Mutation — drop the dispatcher's results**
 
