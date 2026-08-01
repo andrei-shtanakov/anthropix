@@ -178,6 +178,23 @@ defmodule Anthropix.Tool.Dispatcher do
   def cancel(%__MODULE__{} = state), do: settle(%{state | mode: :draining, queue: []})
 
   @doc """
+  Stops starting new work while keeping the queue.
+
+  The difference from `cancel/1` is the queue. `cancel/1` clears it, because a
+  cancelled request has nothing to report. A deadline may: the tools that never
+  started are a fact about the request, and discarding them discards the only
+  record of it. Whether that record surfaces anywhere is the deadline's decision
+  to make, not this function's.
+
+  Keeping the queue is also what makes `fill/1`'s `:draining` clause
+  load-bearing. Before this function existed, both paths into `:draining`
+  emptied the queue themselves, so nothing could reach `fill/1` in that mode
+  with anything left to dispatch and no test could pin the clause.
+  """
+  @spec drain(t()) :: {:continue, t()} | {:cancelled, t()}
+  def drain(%__MODULE__{} = state), do: settle(%{state | mode: :draining})
+
+  @doc """
   Kills every active worker and takes back everything it might have left behind.
 
   The hard counterpart to `cancel/1`, for when the owner is gone and there is
