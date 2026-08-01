@@ -144,8 +144,9 @@ defmodule Anthropix.SessionTest do
                %{"role" => "user", "content" => "First question."}
              ]
 
-      # The rebuilt machine carries the same request shape as the first one —
-      # same model, same params — not just the same history.
+      # The API params are fixed for the life of the session (`start_link/2`'s
+      # `@doc`), so the second request carries the same model regardless of
+      # what the rebuilt machine does with them. Only `messages` differs.
       assert second_request["model"] == first_request["model"]
 
       assert [first_turn, assistant_turn, second_turn] = second_request["messages"]
@@ -176,6 +177,11 @@ defmodule Anthropix.SessionTest do
           1 -> Mock.stream(conn, :messages_tools)
           # Round 2, built on the completed tool round: fails outright.
           3 -> Mock.respond(conn, 500)
+          # The request after the failure carries two consecutive user-role
+          # turns (the tool-result turn and the new question). Let it
+          # complete, so the session is proved to survive that shape rather
+          # than merely to have sent it.
+          4 -> Mock.stream(conn, :messages)
         end
       end
 
@@ -196,7 +202,7 @@ defmodule Anthropix.SessionTest do
       assert List.last(error_roles) == "user"
 
       # The session survives a failed request and accepts a new one.
-      assert {:ok, _ref2} = Session.send(pid, "And again.")
+      assert {:ok, ref2} = Session.send(pid, "And again.")
       assert_receive {:request, 4, third_request_messages}, 500
 
       # The next request carries the committed round plus the new question —
@@ -204,6 +210,12 @@ defmodule Anthropix.SessionTest do
       # nothing from the failed round 2 mixed in, plus the new user turn.
       assert Enum.take(third_request_messages, 3) == round_2_messages
       assert List.last(third_request_messages) == %{"role" => "user", "content" => "And again."}
+
+      # And the session carries it through to completion — the session
+      # surviving is a tested property of this shape, not an accident of the
+      # test ending before anything looks at it again.
+      assert_receive {:anthropix, ^pid, ^ref2, {:done, %Result{}}}, 1_000
+      assert Process.alive?(pid)
     end
   end
 

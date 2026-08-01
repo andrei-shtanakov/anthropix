@@ -133,12 +133,10 @@ defmodule Anthropix.Session do
   `message` is either a string, which becomes a user turn, or a list of content
   blocks for a turn that carries more than text.
 
-  Continuity across requests is full: `terminate_request/2` commits the
-  outcome of every request — `Machine.tools_done/2` folds each completed tool
-  round in along the way, and the terminal outcome itself folds in on top, the
-  model's final answer on `{:done, _}` or nothing more than the completed
-  rounds already folded in on `{:error, _}`. Either way the next `send/3` on
-  the same session builds on everything the last one committed.
+  Each request builds on everything the previous one committed: on success,
+  the model's final answer; on failure, every tool round that completed
+  before it failed. History never ends on an assistant turn left waiting for
+  a response.
   """
   @spec send(GenServer.server(), String.t() | [map()], keyword()) ::
           {:ok, reference()} | {:error, :busy}
