@@ -384,9 +384,12 @@ defmodule Anthropix.SessionTest do
       # answers {:continue, state} unchanged for anything it does not recognise,
       # so loose and narrow routing are observably identical here, and this
       # passes against B1's code as-is. It is scenario coverage, pinned by
-      # inspection and a one-time mutation recorded in
-      # .superpowers/sdd/2026-08-01-streaming-session-phase-b2/task-2-report.md,
-      # not by this assertion. The routing restriction itself is pinned by a
+      # inspection and a one-time mutation, not by this assertion: probed
+      # against the routing below, a foreign two-tuple and a foreign :DOWN
+      # each fell past these clauses to the catch-all; dropping the ref
+      # constraint swallowed the two-tuple instead, dropping the monitors
+      # guard swallowed the :DOWN instead, and neither mutation showed up on
+      # the other's probe. The routing restriction itself is pinned by a
       # later task's test, once EXIT handling gives a foreign message
       # somewhere to go that a loosely-routed dispatcher would otherwise
       # swallow.
