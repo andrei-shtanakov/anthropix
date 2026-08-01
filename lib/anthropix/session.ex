@@ -120,7 +120,7 @@ defmodule Anthropix.Session do
   """
   @spec start_link(Anthropix.client(), keyword()) :: GenServer.on_start()
   def start_link(client, opts) do
-    GenServer.start_link(__MODULE__, {client, opts})
+    GenServer.start_link(__MODULE__, {client, opts, self()})
   end
 
   @doc """
@@ -145,10 +145,9 @@ defmodule Anthropix.Session do
   end
 
   @impl true
-  def init({client, opts}) do
+  def init({client, opts, owner}) do
     {session_opts, params} = Keyword.split(opts, @option_keys)
     options = NimbleOptions.validate!(session_opts, @options_schema)
-    owner = self()
 
     {:ok,
      %__MODULE__{

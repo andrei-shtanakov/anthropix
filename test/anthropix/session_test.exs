@@ -384,4 +384,23 @@ defmodule Anthropix.SessionTest do
       assert released.dispatcher == nil
     end
   end
+
+  describe "subscriber default" do
+    test "without an explicit :subscriber, events reach the process that started the session" do
+      # Deliberately bypasses `start_session/2`, which always merges
+      # `subscriber: self()` — that would hide exactly the bug this pins.
+      # `Session.start_link/2` is called directly with no `:subscriber` at all,
+      # to hold the option's own `@doc` ("Defaults to the caller.") against the
+      # process that actually calls `start_link/2`, not whatever `state.owner`
+      # happens to hold.
+      client = Mock.client(&Mock.stream(&1, :messages))
+      opts = Keyword.delete(@defaults, :subscriber)
+
+      {:ok, pid} = Session.start_link(client, opts)
+      on_exit(fn -> if Process.alive?(pid), do: GenServer.stop(pid) end)
+
+      assert {:ok, ref} = Session.send(pid, "Write a haiku about the sky.")
+      assert_receive {:anthropix, ^pid, ^ref, {:done, %Result{}}}, 1_000
+    end
+  end
 end
