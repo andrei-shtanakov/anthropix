@@ -33,10 +33,15 @@ defmodule Anthropix.Session do
   its owner goes down with it.
 
   The session does not outlive its owner. When the owner exits — for any
-  reason, `:normal` included — the session stops and takes its in-flight
-  request and any running tool workers with it. The one exception is a
-  session killed with `:kill`, which is untrappable: its tool workers, which
-  are monitored rather than linked, survive it.
+  reason, `:normal` and `:kill` included — the session stops and takes its
+  in-flight request and any running tool workers with it.
+
+  What can be left behind is the tool workers, and only when the *session
+  itself* is killed with `:kill`. They are monitored rather than linked, so
+  nothing kills them implicitly; the session kills them on its way out, and
+  `:kill` is the one signal it cannot trap and so has no way out to do it on.
+  Stop a session with `GenServer.stop/1`, or from a supervisor whose child
+  spec shuts it down rather than brutally killing it.
 
   `{:tool_result, _, _, :ok | :error}` carries no payload — enough to render
   "✓ get_weather" without putting tool output in a UI or a log by default.
@@ -306,9 +311,16 @@ defmodule Anthropix.Session do
   # `:gen_server` intercepts before `handle_info/2` is offered it. Log it
   # rather than let it vanish into the catch-all, but do not take a working
   # session down over a signal it has no stake in.
+  #
+  # Which process exited goes in the message, not only in the metadata: the
+  # library ships no `config/`, so a host that has not configured Logger's
+  # `:metadata` prints the default set and nothing here. The message has to
+  # stand on its own — "something exited, reason unknown to you" is not a
+  # diagnostic. The metadata stays for hosts that do collect it.
   def handle_info({:EXIT, pid, reason}, state) do
     Logger.warning(
-      "Anthropix session saw an unexpected linked process exit: #{inspect(reason)}",
+      "Anthropix session #{inspect(self())} saw an unexpected linked process exit: " <>
+        "#{inspect(pid)} exited with #{inspect(reason)}",
       session: self(),
       exited: pid
     )

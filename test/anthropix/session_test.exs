@@ -380,19 +380,24 @@ defmodule Anthropix.SessionTest do
       # trap_exit that would swallow {:EXIT, owner, reason}. The session must
       # route only the dispatcher's own ref and its own monitors to it.
       #
-      # This test is not a gate on that routing restriction: Dispatcher.handle/2
-      # answers {:continue, state} unchanged for anything it does not recognise,
-      # so loose and narrow routing are observably identical here, and this
-      # passes against B1's code as-is. It is scenario coverage, pinned by
-      # inspection and a one-time mutation, not by this assertion: probed
-      # against the routing below, a foreign two-tuple and a foreign :DOWN
-      # each fell past these clauses to the catch-all; dropping the ref
-      # constraint swallowed the two-tuple instead, dropping the monitors
-      # guard swallowed the :DOWN instead, and neither mutation showed up on
-      # the other's probe. The routing restriction itself is pinned by a
-      # later task's test, once EXIT handling gives a foreign message
-      # somewhere to go that a loosely-routed dispatcher would otherwise
-      # swallow.
+      # Once the session began reporting foreign exits, the {:EXIT, _, _} half
+      # of that stopped being free: a foreign exit now has an observable
+      # destination, and the log assertion below fails against B1's
+      # match-anything clause, which routes it to Dispatcher.handle/2 to be
+      # answered {:continue, state} and lost. Measured.
+      #
+      # What this still cannot distinguish is the pair of partial narrowings
+      # the routing restriction is actually about — dropping the
+      # %Dispatcher{ref: ref} constraint, and dropping the
+      # is_map_key(monitors, _) guard. Each keeps its head shape, a two-tuple
+      # and a five-tuple, so a three-tuple exit falls past either one and this
+      # test stays green under both. Measured, separately, both ways. They are
+      # gated by a later task's test, not by this one; here they rest on
+      # inspection and a one-time mutation: probed against the routing below,
+      # a foreign two-tuple and a foreign :DOWN each fell past these clauses;
+      # dropping the ref constraint swallowed the two-tuple instead, dropping
+      # the monitors guard swallowed the :DOWN instead, and neither mutation
+      # showed up on the other's probe.
       test_pid = self()
 
       pid =
@@ -403,11 +408,29 @@ defmodule Anthropix.SessionTest do
       {:ok, ref} = Session.send(pid, "Weather?")
       assert_receive {:tool_gate, gate_pid}, 1_000
 
-      Kernel.send(pid, {:probe, self()})
-      Kernel.send(pid, {:EXIT, spawn(fn -> :ok end), :some_reason})
+      foreign_pid = spawn(fn -> :ok end)
 
-      # The catch-all must be what sees these, not the dispatcher clause.
-      assert :sys.get_state(pid).dispatcher != nil
+      log =
+        ExUnit.CaptureLog.capture_log(fn ->
+          Kernel.send(pid, {:probe, self()})
+          Kernel.send(pid, {:EXIT, foreign_pid, :some_reason})
+
+          # A round-trip, so both messages above are handled before the
+          # captured log is read.
+          assert :sys.get_state(pid).dispatcher != nil
+        end)
+
+      # Neither message belongs to the dispatcher, so the session handles them
+      # itself and the dispatcher is left exactly as it was. Which session
+      # clause does the handling is not the point and has changed once
+      # already; that the dispatcher is not handed them is.
+      #
+      # The exit is reported rather than swallowed, and the report identifies
+      # both the process and the reason on its own — Logger's default console
+      # metadata prints neither, so anything left in the metadata alone would
+      # not reach an operator.
+      assert log =~ inspect(foreign_pid)
+      assert log =~ ":some_reason"
 
       Kernel.send(gate_pid, :release)
       assert_receive {:anthropix, ^pid, ^ref, {:done, %Result{}}}, 2_000
@@ -797,6 +820,11 @@ defmodule Anthropix.SessionTest do
       # left unread to satisfy it for the wrong reason.
       events = collect_until_terminal(pid, ref)
       assert {:done, %Result{}} = List.last(events)
+
+      # Cannot fail: `collect_until_terminal/3` returns at the first terminal
+      # payload, so its result holds exactly one by construction. Kept for the
+      # convention this file already follows, not counted as coverage — the
+      # gate for a spurious second terminal is the `refute_receive` below.
       assert Enum.count(events, &terminal?/1) == 1
 
       # Repeats the pair the task itself already sent, so the assertion does
