@@ -646,6 +646,12 @@ Append to `test/anthropix/tool/dispatcher_test.exs`:
   end
 
   # Drives the dispatcher to completion the way a blocking caller would.
+  # Note it matches on start/3's verdict before receiving anything: a batch of
+  # only-unknown tool names is already complete and no message will ever arrive.
+  defp drain({:complete, results}), do: results
+
+  defp drain({:continue, state}), do: drain(state)
+
   defp drain(state) do
     receive do
       message ->
@@ -798,12 +804,17 @@ defmodule Anthropix.Tool.Dispatcher do
   folds it in. That is what lets one implementation serve both a blocking driver
   and a GenServer.
   """
-  @spec start([map()], [Tool.t()], pos_integer()) :: t()
+  # Returns the same shape as handle/2, because a batch can finish without ever
+  # spawning anything: if every tool_use names a tool that does not exist, the
+  # results are all error results and no message will ever arrive. A bare state
+  # return would leave the driver waiting forever for a message nothing sends.
+  @spec start([map()], [Tool.t()], pos_integer()) :: {:continue, t()} | {:complete, [map()]}
   def start(tool_uses, tools, max_concurrency) do
     queue = Enum.with_index(tool_uses) |> Enum.map(fn {use, index} -> {index, use} end)
 
     %__MODULE__{tools: tools, max_concurrency: max_concurrency, queue: queue}
     |> fill()
+    |> settle()
   end
 
   @doc """
@@ -1284,6 +1295,13 @@ defmodule Anthropix.Tool.Executor do
     |> Dispatcher.start(tools, max_concurrency)
     |> collect()
   end
+
+  # start/3 returns the same verdict shape as handle/2, because a batch of only
+  # unknown tool names finishes without spawning anything and no message would
+  # ever arrive to drive it. Match on that before entering the receive loop.
+  defp collect({:complete, results}), do: results
+
+  defp collect({:continue, state}), do: collect(state)
 
   defp collect(state) do
     receive do
