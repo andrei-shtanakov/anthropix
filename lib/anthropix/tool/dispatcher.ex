@@ -178,23 +178,64 @@ defmodule Anthropix.Tool.Dispatcher do
   def cancel(%__MODULE__{} = state), do: settle(%{state | mode: :draining, queue: []})
 
   @doc """
-  Kills every active worker, cancels their timers and drops their monitors.
+  Kills every active worker and takes back everything it might have left behind.
 
   The hard counterpart to `cancel/1`, for when the owner is gone and there is
-  nothing left to drain for. Nothing is left behind to arrive later: no verdict
-  is returned because there is nothing further to drive.
+  nothing left to drain for. No verdict is returned because there is nothing
+  further to drive — so nothing of this dispatcher's may be left in the caller's
+  mailbox either, and all three of its message kinds are accounted for: the
+  timer is cancelled and its message flushed, the `:DOWN` is received, and the
+  worker's outcome is flushed after it.
+
+  This is the one place the dispatcher blocks, and only briefly: for each worker
+  it waits for the `:DOWN` its own `:kill` guarantees. That wait is what makes
+  flushing the outcome sound — see `kill_and_flush/2`. `handle/2` and `cancel/1`
+  still wait for nothing.
+
+  Every receive is selective, matched on this dispatcher's `ref` and on the
+  worker's own `monitor_ref` and pid, because this runs in the caller's process:
+  the caller's own messages and monitors are none of its business.
   """
   @spec shutdown(t()) :: t()
   def shutdown(%__MODULE__{} = state) do
     state =
       Enum.reduce(state.active, state, fn {pid, entry}, state ->
         cancel_timer(state, entry)
-        state = drop(state, pid)
-        Process.exit(entry.pid, :kill)
-        state
+        kill_and_flush(state.ref, entry)
+        drop(state, pid)
       end)
 
     %{state | queue: [], mode: :draining}
+  end
+
+  # Order is the whole point here.
+  #
+  # `Process.exit/2` only queues a signal: a worker that is still running can get
+  # its outcome sent before it is scheduled to handle one. So an immediate flush
+  # can run *before* the message it is looking for exists, and find it in the
+  # mailbox microseconds later — which is exactly the leak this is here to
+  # prevent. Waiting for the `:DOWN` first removes the window: once the death has
+  # been observed, anything the worker sent was sent strictly before it, so it is
+  # already in the mailbox and a zero-timeout receive is guaranteed to find it.
+  #
+  # The `:DOWN` wait cannot hang. `:kill` is untrappable, so the worker
+  # terminates; and an entry still in `active` always has a live, unconsumed
+  # monitor, because `drop/2` is the only thing that retires one and it removes
+  # the entry in the same breath. Which is also why `drop/2` has to come *after*
+  # this: its `demonitor(_, [:flush])` would consume the very `:DOWN` being
+  # waited for, and the wait would never return.
+  defp kill_and_flush(ref, %{pid: pid, monitor_ref: monitor_ref}) do
+    Process.exit(pid, :kill)
+
+    receive do
+      {:DOWN, ^monitor_ref, :process, ^pid, _reason} -> :ok
+    end
+
+    receive do
+      {^ref, {^pid, {:outcome, _outcome}}} -> :ok
+    after
+      0 -> :ok
+    end
   end
 
   # Defence in depth, and currently unpinnable: both paths into `:draining` —
@@ -287,8 +328,10 @@ defmodule Anthropix.Tool.Dispatcher do
   # Demonitoring here is safe because `drop/2` is never reached while a `:DOWN`
   # is still wanted: the timeout path deliberately keeps its entry, and its
   # armed monitor, until `handle_down/4` absorbs the `:DOWN`, and `handle_down/4`
-  # only drops once it has one. `[:flush]` takes back a `:DOWN` that was already
-  # on its way, so nothing of ours is left in the driver's mailbox either.
+  # only drops once it has one. `shutdown/1` — the third caller — receives the
+  # `:DOWN` itself, and must do so *before* getting here for exactly this reason.
+  # `[:flush]` takes back a `:DOWN` that was already on its way, so nothing of
+  # ours is left in the driver's mailbox either.
   defp drop(state, pid) do
     case Map.pop(state.active, pid) do
       {nil, active} ->

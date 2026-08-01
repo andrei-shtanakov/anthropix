@@ -479,6 +479,111 @@ defmodule Anthropix.Tool.DispatcherTest do
 
       refute_receive {:DOWN, ^monitor_ref, :process, ^pid, _reason}, 200
     end
+
+    test "an outcome already waiting in the mailbox does not survive the shutdown" do
+      # The worker is allowed to finish first, so its outcome and its :DOWN are
+      # both queued before shutdown/1 is ever called. Cancelling a timer, killing
+      # an already-dead pid and dropping a monitor does nothing about the outcome
+      # sitting between them, and it would be left in the mailbox of a driver
+      # that will never receive again.
+      tools = [tool("quick", fn _ -> {:ok, "done"} end, timeout: 5_000)]
+      {:continue, state} = Dispatcher.start([tool_use("toolu_1", "quick")], tools, 1)
+      ref = state.ref
+      [%{pid: pid, monitor_ref: monitor_ref}] = Map.values(state.active)
+
+      # Polled rather than received: assert_receive would consume the very
+      # messages the shutdown is supposed to deal with.
+      wait_until(fn ->
+        queued = mailbox()
+
+        Enum.any?(queued, &match?({^ref, {^pid, {:outcome, _outcome}}}, &1)) and
+          Enum.any?(queued, &match?({:DOWN, ^monitor_ref, :process, ^pid, _reason}, &1))
+      end)
+
+      Dispatcher.shutdown(state)
+
+      assert mailbox() == []
+    end
+
+    test "a worker killed mid-execution leaves no outcome behind" do
+      # The race the :DOWN wait exists for: shutdown/1 is called while the worker
+      # is still running, microseconds from sending its outcome. Process.exit/2
+      # only queues a signal, and a running worker can get its send in before it
+      # is scheduled to handle one — so an immediate flush may look for a message
+      # that does not exist yet, and find it in the mailbox a moment later.
+      #
+      # The flag is set by the tool function immediately before it returns, which
+      # is a handful of reductions before the wrapper sends. That puts the kill
+      # and the send within the same few microseconds of each other; which one
+      # wins is up to the schedulers, and both sides must leave a clean mailbox.
+      # Repeated, because one pass only samples one side.
+      flag = :atomics.new(1, [])
+
+      tools = [
+        tool(
+          "racing",
+          fn _ ->
+            :atomics.put(flag, 1, 1)
+            {:ok, "raced"}
+          end,
+          timeout: 5_000
+        )
+      ]
+
+      for _ <- 1..200 do
+        :atomics.put(flag, 1, 0)
+        {:continue, state} = Dispatcher.start([tool_use("toolu_1", "racing")], tools, 1)
+
+        spin_until_set(flag)
+        Dispatcher.shutdown(state)
+
+        assert mailbox() == [], "the shutdown left #{inspect(mailbox())} behind"
+      end
+    end
+
+    test "no outcome, timeout or :DOWN for the worker survives the shutdown" do
+      # All three of the dispatcher's own message kinds queued at once: a 10ms
+      # deadline that has already fired, and a 40ms reply that arrived after it
+      # along with the worker's death. Nothing drains any of them in between, so
+      # what shutdown/1 leaves behind is exactly what it failed to take back.
+      tools = [tool("late", fn _ -> Process.sleep(40) && {:ok, "late"} end, timeout: 10)]
+
+      {:continue, state} = Dispatcher.start([tool_use("toolu_1", "late")], tools, 1)
+      ref = state.ref
+      [%{pid: pid, monitor_ref: monitor_ref}] = Map.values(state.active)
+
+      wait_until(fn ->
+        queued = mailbox()
+
+        {ref, {:tool_timeout, pid}} in queued and
+          Enum.any?(queued, &match?({^ref, {^pid, {:outcome, _outcome}}}, &1)) and
+          Enum.any?(queued, &match?({:DOWN, ^monitor_ref, :process, ^pid, _reason}, &1))
+      end)
+
+      Dispatcher.shutdown(state)
+
+      assert mailbox() == []
+    end
+
+    test "an unrelated message and a foreign :DOWN both survive the shutdown" do
+      # shutdown/1 runs in the caller's own process, and now blocks in a receive
+      # there. A catch-all receive — or a bare {:DOWN, _, _, _, _} match — would
+      # steal the caller's own messages and its own monitor replies on the way
+      # past. It may only ever take its own.
+      send(self(), :unrelated)
+      {foreign_pid, foreign_ref} = spawn_monitor(fn -> :ok end)
+
+      wait_until(fn ->
+        Enum.any?(mailbox(), &match?({:DOWN, ^foreign_ref, :process, ^foreign_pid, _reason}, &1))
+      end)
+
+      tools = [tool("hung", fn _ -> Process.sleep(5_000) end, timeout: 5_000)]
+      {:continue, state} = Dispatcher.start([tool_use("toolu_1", "hung")], tools, 1)
+
+      Dispatcher.shutdown(state)
+
+      assert [:unrelated, {:DOWN, ^foreign_ref, :process, ^foreign_pid, :normal}] = mailbox()
+    end
   end
 
   describe "message hygiene" do
@@ -523,6 +628,52 @@ defmodule Anthropix.Tool.DispatcherTest do
         cancel_step(state, message)
     after
       2_000 -> flunk("dispatcher never drained")
+    end
+  end
+
+  # Reads the mailbox without consuming any of it. For the shutdown tests this
+  # is the honest instrument: refute_receive can only say a message did not
+  # arrive within a window, while these assertions are about what is *still*
+  # sitting there the moment shutdown/1 returns.
+  defp mailbox do
+    {:messages, messages} = Process.info(self(), :messages)
+    messages
+  end
+
+  # Spins rather than blocks. Waking from a receive costs far more than the
+  # window the race test is trying to land inside, so a blocking wait would put
+  # the parent behind the worker every single time and sample only one side of
+  # the race. The clock is consulted every 1_000 turns so the spin stays tight.
+  defp spin_until_set(flag) do
+    spin_until_set(flag, System.monotonic_time(:millisecond) + 1_000, 0)
+  end
+
+  defp spin_until_set(flag, deadline, turn) do
+    cond do
+      :atomics.get(flag, 1) == 1 ->
+        :ok
+
+      rem(turn, 1_000) == 0 and System.monotonic_time(:millisecond) > deadline ->
+        flunk("the worker never reached its return")
+
+      true ->
+        spin_until_set(flag, deadline, turn + 1)
+    end
+  end
+
+  defp wait_until(fun), do: wait_until(fun, System.monotonic_time(:millisecond) + 1_000)
+
+  defp wait_until(fun, deadline) do
+    cond do
+      fun.() ->
+        :ok
+
+      System.monotonic_time(:millisecond) > deadline ->
+        flunk("the mailbox never reached the expected state: #{inspect(mailbox())}")
+
+      true ->
+        Process.sleep(5)
+        wait_until(fun, deadline)
     end
   end
 
