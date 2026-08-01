@@ -363,6 +363,8 @@ defmodule Anthropix.SessionTest do
 
           receive do
             :release -> :ok
+          after
+            2_000 -> raise "never released"
           end
 
           {:ok, "17 degrees and raining"}
@@ -382,10 +384,12 @@ defmodule Anthropix.SessionTest do
       # answers {:continue, state} unchanged for anything it does not recognise,
       # so loose and narrow routing are observably identical here, and this
       # passes against B1's code as-is. It is scenario coverage, pinned by
-      # inspection and a one-time mutation recorded in the task's report, not
-      # by this assertion. The routing restriction itself is pinned by a later
-      # task's test, once EXIT handling gives a foreign message somewhere to go
-      # that a loosely-routed dispatcher would otherwise swallow.
+      # inspection and a one-time mutation recorded in
+      # .superpowers/sdd/2026-08-01-streaming-session-phase-b2/task-2-report.md,
+      # not by this assertion. The routing restriction itself is pinned by a
+      # later task's test, once EXIT handling gives a foreign message
+      # somewhere to go that a loosely-routed dispatcher would otherwise
+      # swallow.
       test_pid = self()
 
       pid =

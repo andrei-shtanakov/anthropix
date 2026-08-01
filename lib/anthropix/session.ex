@@ -227,16 +227,16 @@ defmodule Anthropix.Session do
   # Repeating `ref` across the two arguments is a match constraint, not a
   # rebind: the message's ref must equal this dispatcher's.
   #
-  # Dispatcher clauses intentionally precede EXIT handling and must remain
-  # ownership-scoped; the owner-exit test pins that they cannot consume
-  # foreign lifecycle messages.
+  # Dispatcher clauses will precede EXIT handling and must remain
+  # ownership-scoped, so that Task 4's `{:EXIT, _, _}` cannot be consumed
+  # here; the owner-exit test added there is what pins it.
   #
   # `{:cancelled, _}` is deliberately unmatched below: it needs `mode:
-  # :draining`, which only `Dispatcher.cancel/1` and `shutdown/1` set, and B1
-  # calls neither. B2's `cancel/2` is what makes it reachable — add the
-  # branch there, not here.
+  # :draining`, which only `Dispatcher.cancel/1`, `drain/1`, and `shutdown/1`
+  # set, and B1 calls none of them. B2's `cancel/2` is what makes it
+  # reachable — add the branch there, not here.
   def handle_info({ref, _payload} = message, %{dispatcher: %Dispatcher{ref: ref}} = state) do
-    dispatch(state, message)
+    route(state, message)
   end
 
   def handle_info(
@@ -244,14 +244,14 @@ defmodule Anthropix.Session do
         %{dispatcher: %Dispatcher{monitors: monitors}} = state
       )
       when is_map_key(monitors, monitor_ref) do
-    dispatch(state, message)
+    route(state, message)
   end
 
   # Anything else is not this session's business, or is bookkeeping for a task
   # whose result has already been processed.
   def handle_info(_message, state), do: {:noreply, state}
 
-  defp dispatch(state, message) do
+  defp route(state, message) do
     case Dispatcher.handle(state.dispatcher, message) do
       {:continue, dispatcher} -> {:noreply, %{state | dispatcher: dispatcher}}
       {:complete, results} -> tools_done(state, results)
