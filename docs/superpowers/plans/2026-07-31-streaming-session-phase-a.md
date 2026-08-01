@@ -1332,13 +1332,21 @@ For each mutation: apply it, run the suite, record which tests failed, revert, c
 
 In `lib/anthropix/agent/machine.ex`, change `next_request/1` to return `state` unchanged instead of `%{state | iterations: state.iterations + 1}`.
 
-Run: `mix test test/anthropix/agent/machine_test.exs` **first**, not the whole suite.
+This mutation produces **two different kinds of evidence**, and they must be recorded separately. Do not merge them into one verdict.
 
-Expected: the machine's budget tests fail — "does not authorise a tool round once the budget is spent" (with the counter stuck at 0, `0 >= 1` is false and the round is authorised) and "the budget error still carries the call that was made" (`iterations` reports 0 instead of 1).
+**The primary gate — an ordinary failure.**
 
-**Then run the full suite with a timeout**, because this mutation can hang rather than fail: with the counter never rising, a scenario that always asks for tools never reaches its budget and the loop recurses without end. A hang is a pass for this gate — it means the counter is load-bearing — but record it as a hang rather than as a failure, and do not wait on it indefinitely.
+Run: `mix test test/anthropix/agent/machine_test.exs`
 
-Revert and confirm green.
+Expected: a normal test failure. "Does not authorise a tool round once the budget is spent" fails because with the counter stuck at 0 the guard `0 >= 1` is false and the round is authorised; "the budget error still carries the call that was made" fails because `iterations` reports 0 instead of 1. **This is the evidentiary gate.** If these pass, the counter is not held by anything and that is the finding, whatever the full suite then does.
+
+**The secondary signal — controlled non-termination.**
+
+Run the full suite with an explicit, bounded timeout — for example `timeout 120 mix test`. With the counter never rising, a scenario that always asks for tools never reaches its budget and the loop recurses without end.
+
+A timeout here is **supplementary confirmation, not a pass in its own right**. Record it as *mutation detected by non-termination*, never as a successful run. A hang proves only that something did not finish; on its own it is indistinguishable from a broken environment.
+
+**Then close the loop before the next mutation.** Restore the source, run the full suite again, and confirm separately that it terminates green. Without that step an expected non-termination and an infrastructure problem look identical, and a later gate would inherit the ambiguity.
 
 - [ ] **Step 2: Mutation — make the cumulative merge add**
 
@@ -1370,7 +1378,15 @@ Revert and confirm green.
 
 - [ ] **Step 5: Report**
 
-Record, for each of the four, which tests failed. If any mutation left the suite green, say so plainly: that seam is not held, and phase B would build on an unverified base.
+Record, for each of the four, which tests failed — by name, not by count.
+
+Distinguish three outcomes and never blur them:
+
+- **failed** — a named test failed. This is what a held seam looks like.
+- **detected by non-termination** — the run did not finish within its bounded timeout. Supplementary only; it must be accompanied by a named ordinary failure from the same mutation, and by a confirmed green run after restoring the source.
+- **green** — the mutation changed nothing any test noticed. **This is a finding.** Say so plainly: that seam is not held, and phase B would build on an unverified base.
+
+Confirm in the report that the source was restored and the full suite ran green between every pair of mutations. Without that, a later gate cannot tell an expected hang from a broken environment.
 
 - [ ] **Step 6: Final verification**
 
