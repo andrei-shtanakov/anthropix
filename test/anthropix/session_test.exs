@@ -295,4 +295,93 @@ defmodule Anthropix.SessionTest do
       assert Process.alive?(pid)
     end
   end
+
+  describe "resource release" do
+    # A plug that reports the process handling the request, then blocks until
+    # released. `Task.async/1` inside `Anthropix.chat/2` runs the plug in the
+    # Task's own process, so `self()` here is `stream_task.pid`. Needed so the
+    # request is genuinely still in flight when the test grabs `stream_task` —
+    # `:messages` alone would race the session's own completion message
+    # against `:sys.get_state/1`'s system message, and that race is not
+    # something a test may depend on either way it falls.
+    defp gated_stream(test_pid) do
+      fn conn ->
+        send(test_pid, {:request_started, self()})
+
+        receive do
+          :release -> Mock.stream(conn, :messages)
+        after
+          2_000 -> raise "never released"
+        end
+      end
+    end
+
+    test "stopping the session kills the stream task it was running" do
+      test_pid = self()
+      pid = Mock.client(gated_stream(test_pid)) |> start_session([])
+
+      {:ok, _ref} = Session.send(pid, "Write a haiku about the sky.")
+      assert_receive {:request_started, _task_pid}, 500
+
+      task = :sys.get_state(pid).stream_task
+      assert %Task{pid: task_pid} = task
+      task_ref = Process.monitor(task_pid)
+
+      :ok = GenServer.stop(pid)
+
+      assert_receive {:DOWN, ^task_ref, :process, ^task_pid, _reason}, 1_000
+    end
+
+    test "stopping the session kills the tool workers it was running" do
+      client = Mock.client(&Mock.stream(&1, {:agent, :weather}))
+      test_pid = self()
+
+      slow =
+        Anthropix.Tool.new!(
+          name: "get_weather",
+          description: "Get the weather",
+          input_schema: %{"type" => "object"},
+          function: fn _ ->
+            Kernel.send(test_pid, {:worker, self()})
+            Process.sleep(30_000)
+            {:ok, "never"}
+          end,
+          timeout: 60_000
+        )
+
+      pid = start_session(client, tools: [slow])
+
+      {:ok, _ref} = Session.send(pid, "What is the weather in London?")
+      assert_receive {:worker, worker_pid}, 2_000
+      worker_ref = Process.monitor(worker_pid)
+
+      :ok = GenServer.stop(pid)
+
+      # Tools are spawn_monitor'd, never linked, so nothing kills them
+      # implicitly. If this fails, the session orphans its workers.
+      assert_receive {:DOWN, ^worker_ref, :process, ^worker_pid, _reason}, 1_000
+    end
+
+    test "releasing twice changes nothing" do
+      # OTP never calls terminate/2 twice, so the idempotence that B2's cleanup
+      # path depends on has to be tested directly. `Task.shutdown/2` requires
+      # the calling process to be the task's owner, and the session is that
+      # owner — so `__release__/1` is driven through `:sys.replace_state/2`,
+      # which runs the given function inside the session itself, rather than
+      # called directly from the test process. Calling it directly from the
+      # test process against a genuinely running task raises `ArgumentError`
+      # for exactly that reason.
+      test_pid = self()
+      pid = Mock.client(gated_stream(test_pid)) |> start_session([])
+
+      {:ok, _ref} = Session.send(pid, "Write a haiku about the sky.")
+      assert_receive {:request_started, _task_pid}, 500
+
+      released = :sys.replace_state(pid, &Session.__release__/1)
+
+      assert :sys.replace_state(pid, &Session.__release__/1) == released
+      assert released.stream_task == nil
+      assert released.dispatcher == nil
+    end
+  end
 end

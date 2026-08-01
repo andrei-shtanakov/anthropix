@@ -245,6 +245,31 @@ defmodule Anthropix.Session do
   # whose result has already been processed.
   def handle_info(_message, state), do: {:noreply, state}
 
+  @doc false
+  # Exposed for the idempotence test: OTP does not call terminate/2 twice, so
+  # the property has to be checked against the function directly.
+  #
+  # Full owner-exit cleanup under `trap_exit` is B2's. This only covers the
+  # ordinary-stop floor `terminate/2` already reaches without it: the request
+  # Task is linked, but an untrapped linked process ignores a `:normal` exit
+  # signal, so it survives its owner unless killed here; the tool workers are
+  # `spawn_monitor`'d, never linked at all, so nothing kills them implicitly,
+  # ever. `Task.shutdown/2` is safe to call from here because the session is
+  # the task's owner — it started the request — and safe to call on a task
+  # that has already finished, which it does not raise on.
+  @spec __release__(t()) :: t()
+  def __release__(%__MODULE__{} = state) do
+    if state.stream_task, do: Task.shutdown(state.stream_task, :brutal_kill)
+    if state.dispatcher, do: Dispatcher.shutdown(state.dispatcher)
+    %{state | stream_task: nil, dispatcher: nil}
+  end
+
+  @impl true
+  def terminate(_reason, state) do
+    __release__(state)
+    :ok
+  end
+
   defp advance(state) do
     case Machine.next_request(state.machine) do
       {:ok, request, machine} ->
