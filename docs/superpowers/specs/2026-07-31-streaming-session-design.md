@@ -177,18 +177,36 @@ is exactly what cancellation is required to let drain.
 The dispatcher holds:
 
 - a queue of `{index, tool_use}`
-- active workers by monitor ref
+- active workers by pid
+- the monitor refs it currently holds
 - results by original index
 - `max_concurrency`
 - state `:running | :draining`
 
 ```elixir
-Dispatcher.start(tool_uses, tools, max_concurrency) :: state
+Dispatcher.start(tool_uses, tools, max_concurrency) :: {:continue, state}
+                                                     | {:complete, [result]}
 Dispatcher.handle(state, message) :: {:continue, state}
                                    | {:complete, [result]}
                                    | {:cancelled, state}
-Dispatcher.cancel(state)          :: state
+Dispatcher.cancel(state)          :: {:continue, state} | {:cancelled, state}
+Dispatcher.shutdown(state)        :: state
 ```
+
+**Every operation a driver calls returns a transition it must handle** — `start/3`,
+`handle/2` and `cancel/1` alike. Neither returns a bare state, and for the same reason in
+both cases: the work can be over before any message exists to say so. A batch whose
+`tool_use` blocks all name tools that do not exist spawns nothing and completes inside
+`start/3`; cancelling a batch whose workers have all already finished is done the moment it
+is asked for. A driver that assumed a bare state would wait forever for a message nothing
+sends, and a driver must never have to read `active` to find out which case it is in.
+
+`shutdown/1` is the exception, and returns a bare state: it is terminal, so there is no
+transition left to drive.
+
+`max_concurrency` must be a positive integer; the dispatcher raises `ArgumentError`
+otherwise. A window of zero dispatches nothing and leaves the queue intact, which is a
+silent deadlock rather than an error — so it is made into an error at the boundary.
 
 Algorithm:
 
@@ -213,22 +231,42 @@ absence, because they drive the blocking `Executor` and would keep passing.
 Each active entry therefore carries its own timer:
 
 ```elixir
-active[monitor_ref] = %{
+active[pid] = %{
   pid: pid,
   index: index,
+  tool: tool,
   tool_use: tool_use,
-  timer_ref: timer_ref
+  monitor_ref: monitor_ref,
+  timer_ref: timer_ref,
+  timed_out: false
 }
 ```
 
-On dispatch, `Process.send_after(self(), {:tool_timeout, monitor_ref}, tool.timeout)`.
+Keyed by **pid**, not by monitor ref: the parent has the pid from `spawn_monitor`, the
+worker has it as `self()`, and `:DOWN` carries it too — so all three message kinds look up
+the same entry with no handshake to arrange. The monitor refs are kept in a second map,
+which is what lets a driver's selective receive ask "am I still watching anyone"; entries
+are removed from both maps together, and the monitor given up with `[:flush]`.
+
+On dispatch, `Process.send_after(self(), {ref, {:tool_timeout, pid}}, tool.timeout)` — the
+payload carries the pid for the same reason, and every message the dispatcher sends itself
+is wrapped in its own `ref` so a driver can claim its traffic and nothing else.
 
 | Event | Transition |
 | --- | --- |
 | Result arrives first | Accept it, cancel the timer, drop the entry from `active` |
 | `:DOWN` without a result | Normalise to an exit outcome, cancel the timer |
 | Timeout arrives first | Kill the worker, record a timeout result, keep the entry until its `:DOWN` is absorbed |
-| Result, timeout or `:DOWN` for a monitor ref no longer in `active` | Ignore — this replaces the old flush |
+| Result, timeout or `:DOWN` for a pid no longer in `active` | Ignore — this replaces the old flush |
+
+Cancelling a timer is not enough on its own. `Process.cancel_timer/1` returns `false` when
+the timer has already fired, and the `{ref, {:tool_timeout, pid}}` is by then in the
+driver's mailbox; if that entry was the last active one, the driver's next verdict is
+terminal and it stops receiving. The dispatcher therefore takes the message back with a
+zero-timeout selective receive whenever `cancel_timer/1` reports `false`, and gives up the
+monitor with `[:flush]`. Nothing of its own is left in a driver's mailbox — the tolerance
+is not pushed onto the drivers, where a `GenServer` without a catch-all `handle_info/2`
+would die on it.
 
 Two rules follow from cancellation, and both matter:
 
