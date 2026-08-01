@@ -24,8 +24,17 @@ These come from phase A and from B1's final review. They are not suggestions; ea
 **C1 — the `:draining` guard must become load-bearing before `Session` touches `cancel/1`.**
 `Dispatcher.fill/1`'s `%{mode: :draining}` clause (`dispatcher.ex:252`) is currently redundant by construction: both paths into `:draining` clear the queue themselves, so no test can pin it. Phase A recorded exactly when that changes — "if a third path into `:draining` appears, or one of the two stops clearing the queue". B2 adds that third path. **Task 1 writes the RED test first**, and no task may wire `Session` to `Dispatcher.cancel/1` until it passes.
 
-**C2 — the dispatcher's entry clause must be restricted to its own messages, not merely ordered below the others.**
-B1's `handle_info(message, %{dispatcher: %Dispatcher{}})` (`session.ex:242`) matches *any* message once a dispatcher is live. It is harmless in B1 only because `stream_task` and `dispatcher` are mutually exclusive. B2 breaks that: under `trap_exit`, `{:EXIT, owner, reason}` can arrive mid tool round, and the loose clause would hand it to the dispatcher, which would return `{:continue, state}` unchanged — **silently swallowing the owner's death.** Task 2 fixes the routing *before* any `{:EXIT, _, _}` clause exists, so the fix is not load-bearing on clause order.
+**C2 — the dispatcher's entry must be scoped to messages it owns. What matters is disjoint message domains, not clause order.**
+B1's `handle_info(message, %{dispatcher: %Dispatcher{}})` (`session.ex:242`) matches *any* message once a dispatcher is live. It is harmless in B1 only because `stream_task` and `dispatcher` are mutually exclusive. B2 breaks that: under `trap_exit`, `{:EXIT, owner, reason}` can arrive mid tool round, and the loose clause would hand it to the dispatcher, which answers `{:continue, state}` unchanged — **silently swallowing the owner's death.**
+
+The domains, and they do not overlap:
+
+- the dispatcher receives only messages carrying **its own** `ref`;
+- a `:DOWN` reaches it only for a `monitor_ref` in **its own** `monitors`;
+- `{:EXIT, _, _}` belongs to no dispatcher and passes below;
+- the final catch-all changes nothing.
+
+**The `{:EXIT, _, _}` clauses therefore sit *below* the dispatcher clauses.** This is deliberate and is what makes the narrowing load-bearing: restoring B1's loose clause then swallows the owner exit and the owner-lifetime test fails. Placing `{:EXIT, _, _}` above instead would make clause order alone rescue the code — verified in pre-flight, the suite stays green with the narrowing reverted — leaving C2 permanently unpinned. Correctness that rests on an incidental line ordering is worse than correctness that rests on a scoped match.
 
 **C3 — every terminal transition passes through one idempotent release path.**
 B1's `terminate_request/2` (`session.ex:379`) nils `stream_task` and `dispatcher` without releasing them. Harmless in B1, where a terminal only follows a settled round. In B2 the deadline and `cancel/2` can terminate a *live* round, and nilling a live `%Task{}` or a live dispatcher leaks it. Task 3 makes the shape
@@ -35,6 +44,31 @@ state |> __release__() |> terminate_request(outcome)
 ```
 
 the only route to a terminal, before anything new can reach it.
+
+## Tasks 4–8 are expanded just-in-time
+
+Tasks 1–3 carry code. **Tasks 4–8 deliberately do not**, and must not be expanded in advance.
+
+The evidence is B1's and this plan's pre-flight, and it points one way: all nine of B1's plan defects, and four of the five found in Tasks 1–3 here, were in speculative code or speculative mutation gates — invented fixtures, a duplicated helper, a test construction the shipped clause heads make impossible, mutations aimed at code that was already pinned or unreachable. Code written ahead of the codebase encodes guesses about the code, and the code is knowable; every such guess is avoidable waste. The prose tasks, by contrast, exposed three design contradictions cheaply, before a line was written.
+
+**The order for each of Tasks 4–8, strictly:**
+
+1. Fix the current tree and the results of the preceding task.
+2. Expand **only the next** task into an executable brief.
+3. Verify the real message and state contracts it depends on.
+4. Write the RED tests and confirm *why* each fails.
+5. Separately check that the mutation gate is constructible at all.
+6. Only then hand GREEN to an implementer.
+7. Move on only after the scoped review.
+
+**Not allowed:**
+
+- adding acceptance criteria after the implementation;
+- treating an already-green test as a new RED;
+- weakening a spec invariant to fit the current implementation;
+- carrying a discovered defect forward without an explicit decision.
+
+The spec remains the source of required behaviour. The just-in-time brief is how that behaviour is checked against the code as it actually stands.
 
 ## Reference
 
@@ -178,19 +212,10 @@ Satisfies **C1**. Dispatcher only — `Session` is not touched.
       assert length(settled.queue) == 1
     end
 
-    test "skipped/1 names the tool uses that never ran" do
-      tools = [tool("first", fn _ -> {:ok, "done"} end), tool("queued", fn _ -> {:ok, "no"} end)]
-      uses = [tool_use("toolu_1", "first"), tool_use("toolu_2", "queued")]
-
-      {:continue, state} = Dispatcher.start(uses, tools, 1)
-      {:continue, drained} = Dispatcher.drain(state)
-
-      assert [%{"id" => "toolu_2", "name" => "queued"}] = Dispatcher.skipped(drained)
-    end
   end
 ```
 
-`drive_until_settled/1` is a test helper: receive the dispatcher's own messages and feed them to `handle/2` until it answers `{:cancelled, _}` or `{:complete, _}`. Write it selectively — pin on the dispatcher's `ref` and its `monitors`, never a catch-all `receive`.
+**Use the existing helper.** `drive_until_settled/1` does not need writing — `drain_until_cancelled/1` already exists at `test/anthropix/tool/dispatcher_test.exs:621`, is already selective on `ref` and `monitors`, and its `cancel_step/2` already handles `{:cancelled, _}`. Pre-flight ran all three tests against it unmodified. Do not write a second one.
 
 - [ ] **Step 2: Run them and watch them fail**
 
@@ -216,18 +241,9 @@ Expected: FAIL — `function Anthropix.Tool.Dispatcher.drain/1 is undefined`.
   """
   @spec drain(t()) :: {:continue, t()} | {:cancelled, t()}
   def drain(%__MODULE__{} = state), do: settle(%{state | mode: :draining})
-
-  @doc """
-  The tool uses that were queued and never started.
-
-  Empty unless the dispatcher was drained by `drain/1` — `cancel/1` and
-  `shutdown/1` clear the queue, so there is nothing left to name.
-  """
-  @spec skipped(t()) :: [map()]
-  def skipped(%__MODULE__{queue: queue}), do: Enum.map(queue, fn {_index, tool_use} -> tool_use end)
 ```
 
-Check the queue's element shape before writing `skipped/1` — read `fill/1` and `dispatch_one/1` to see what a queue entry actually is, and match that rather than the `{index, tool_use}` guessed here.
+**No `skipped/1` in this task.** The plan originally paired one with `drain/1`, and pre-flight found it would be dead code: `Anthropix.Agent.Error` carries `reason, iterations, messages, usage, response` and has no field for skipped tool uses, so there is nowhere for the answer to surface. Extending `Error` would touch the synchronous path too. Task 6 adds it *if* it turns out to need it, at which point it will know where the value goes. Keeping the queue is what `drain/1` is for; naming its contents is a separate decision.
 
 - [ ] **Step 4: Run the tests and watch them pass**
 
@@ -330,11 +346,15 @@ with the shared body extracted:
 
 Leave `{:cancelled, _}` unmatched still — Task 5 adds it, and its comment already says so.
 
-- [ ] **Step 4: The mutation that proves it**
+Carry the routing contract in the comment, not a note about line placement:
 
-Restore the loose clause (keep the new ones deleted) and add, temporarily, a `handle_info({:EXIT, _, _}, state)` clause **below** it that sends the test a marker. Confirm the marker never arrives — the loose clause absorbed it. Then restore the narrow clauses and confirm it does arrive.
+> Dispatcher clauses intentionally precede EXIT handling and must remain ownership-scoped; the owner-exit test pins that they cannot consume foreign lifecycle messages.
 
-Report both. This is the only way to show the fix matters before Task 4 exists.
+- [ ] **Step 4: The one-time demonstration, and why it is only that**
+
+Restore the loose clause (keep the new ones deleted), add a temporary `handle_info({:EXIT, _, _}, state)` clause **below** it that sends the test a marker, and confirm the marker never arrives. Then restore the narrow clauses and confirm it does.
+
+Pre-flight already ran this and it behaves as described. **Record it in the ledger and delete the probe.** It cannot become a committed test: with B1's dispatcher, no message produces a different observable outcome between loose and narrow routing, because `Dispatcher.handle/2`'s catch-all returns the state unchanged. The permanent gate arrives in Task 4 and is named there.
 
 - [ ] **Step 5: Commit**
 
@@ -380,7 +400,20 @@ Satisfies **C3**.
   end
 ```
 
-Write the elided parts yourself against the shipped code; do not invent a way to deliver a terminal that the session cannot actually produce. If B2 has no route yet that terminates a live round — it does not, until Task 5 — **construct it through the session's own mailbox** by sending the result clause a `{task_ref, {:error, reason}}` for the live round while a dispatcher is active, and say in the test comment that Task 5 makes this reachable through `cancel/2`.
+**The construction this plan originally proposed does not work, and pre-flight measured it.** Sending the result clause a `{task_ref, {:error, reason}}` while a dispatcher is live produces nothing: that clause is pinned on `%{stream_task: %Task{ref: task_ref}}`, and `stream_task` is `nil` whenever a dispatcher is live — the result clause nils it before `classify/2` ever reaches `start_tools/2`. The message falls to the catch-all and is dropped silently. B1's own comment about the two fields being mutually exclusive is exactly what defeats it.
+
+The only way to build this test is to **inject the state**, using an instrument the suite already established (`session_test.exs:505`, "releasing twice changes nothing"):
+
+```elixir
+state =
+  :sys.replace_state(pid, fn state ->
+    %{state | stream_task: Task.async(fn -> Process.sleep(30_000) end)}
+  end)
+
+Kernel.send(pid, {state.stream_task.ref, {:error, :boom}})
+```
+
+Say plainly in the test's comment that this state is one the session cannot reach through its own API — it is a jig for the release path, not a scenario. Task 5 makes it reachable for real through `cancel/2`.
 
 - [ ] **Step 2: Run them and watch them fail**
 
@@ -397,12 +430,11 @@ Expected: the worker survives, so the `:DOWN` never arrives.
 
 `__release__/1` already nils both fields, so the subsequent update must not re-nil them as if they were still live — read it and make the composition honest rather than duplicating the clearing.
 
-- [ ] **Step 4: Both mutations, separately**
+- [ ] **Step 4: The one mutation this task can carry**
 
-1. Remove `Task.shutdown` from `__release__/1` → a terminal-with-live-task test must FAIL.
-2. Remove `Dispatcher.shutdown` from `__release__/1` → the worker test must FAIL.
+Remove the `__release__/1` call from `terminate_request/2` → the worker test must FAIL.
 
-Report both verbatim. Restore between them.
+**This task carries the `Dispatcher.shutdown` half only.** Pre-flight found the `Task.shutdown` half cannot be made load-bearing on the `terminate_request/2` path until something can terminate a *live* SSE round, which nothing does until Task 5. Do not write a mutation gate for it here and do not claim one; Task 5 carries "cancelling a live SSE round kills the stream task" as its own gate.
 
 - [ ] **Step 5: Commit**
 
@@ -439,13 +471,24 @@ The spec's signal table is the contract:
 
 `Process.flag(:trap_exit, true)` in `init/1`. The owner is already threaded correctly from `start_link/2` — B1 fixed that; verify it before relying on it.
 
-**Place the new `{:EXIT, _, _}` clauses above the dispatcher clauses.** Task 2 made that not strictly necessary; do it anyway, and say in the comment that the ordering is belt-and-braces over the pinned routing rather than the thing that makes it correct.
+**Place the new `{:EXIT, _, _}` clauses BELOW the dispatcher clauses**, per C2. It is safe because Task 2 scoped the dispatcher clauses to their own `ref` and their own `monitors`, and neither can match a 3-tuple — pre-flight verified this by enumeration and by running it.
 
-- [ ] **Step 4: Verify the supervisor path**
+- [ ] **Step 4: This task carries C2's permanent gate — two mutations, separately**
+
+"The owner dies during a tool round → the session stops and its workers die" is the test that pins Task 2's narrowing. Weaken each half of the scope and confirm the test breaks:
+
+1. Drop the `%Dispatcher{ref: ref}` constraint from the first clause, so it matches any 2-tuple.
+2. Drop the `is_map_key(monitors, monitor_ref)` guard from the second clause, so it matches any `:DOWN`.
+
+**Both must fail a lifecycle or routing test.** A mutation that leaves the suite green means that half of the scope is not pinned, and C2 is not discharged — stop and report rather than proceeding.
+
+Report both verbatim, restoring between them.
+
+- [ ] **Step 5: Verify the supervisor path**
 
 Under `trap_exit`, a supervisor's `:shutdown` now reaches `terminate/2`. Construct it — `start_supervised!` then `stop_supervised!` — and confirm the tool workers die. Then delete B1's comment claiming they survive it, which this task makes false.
 
-- [ ] **Step 5: Commit** — `link the session's life to its owner's`
+- [ ] **Step 6: Commit** — `link the session's life to its owner's`
 
 ---
 
@@ -455,7 +498,8 @@ Under `trap_exit`, a supervisor's `:shutdown` now reaches `terminate/2`. Constru
 - [ ] Stop the SSE request immediately; start no further tools and no further round; let running tools finish or hit their own timeout; **discard** results that arrive during draining; emit no further intermediate events; when the round has drained, emit `:cancelled` and free the session.
 - [ ] `{:error, :busy}` while draining — `send/3` must refuse, and a test must construct the draining window rather than hope for it.
 - [ ] Add the `{:cancelled, _}` branch to `dispatch/2`, and delete the comment saying B2 will add it.
-- [ ] Mutation: remove the "discard results during draining" rule → a test must catch a `:tool_result` event reaching the subscriber after cancellation.
+- [ ] **Carries C3's second gate:** "cancelling a live SSE round kills the stream task" — the mutation is removing `Task.shutdown` from `__release__/1`, which Task 3 could not pin.
+- [ ] **The "discard results during draining" mutation has no production code to remove — re-aim it.** Pre-flight established why: `:tool_result` events are emitted only in `tools_done/2`, reached only on `{:complete, _}`, and `Dispatcher.settle/1`'s `:complete` clause is guarded `mode: :running` (`dispatcher.ex:304`). In `:draining`, `{:complete, _}` is unreachable **by construction inside the dispatcher**, so the session will have no rule to delete. Either aim the mutation at `dispatcher.ex:304` — relax `mode: :running` to `_` — or drop it and state that the property is structural rather than enforced. Decide during the task, and say which in the report.
 
 Cancel uses `Dispatcher.cancel/1`, which clears the queue. Task 1's `drain/1` is the deadline's, not cancellation's — do not confuse them.
 
@@ -465,8 +509,9 @@ Cancel uses `Dispatcher.cancel/1`, which clears the queue. Task 1's `drain/1` is
 
 - [ ] `send/3`'s `opts` becomes live: `:timeout — :infinity | pos_integer()`, default `:infinity`. B1 documented it as reserved; replace that text.
 - [ ] The timer starts when the request is accepted and is cancelled on any terminal outcome.
-- [ ] On expiry: stop starting new work — `Dispatcher.drain/1`, not `cancel/1`, so the skipped tools can be named — and terminate with `{:error, %Error{reason: :timeout}}`.
-- [ ] **The deadline is not a bound on time-to-terminal.** With graceful draining the terminal event can arrive later than the deadline by as much as the longest running tool has left. Say so in the `@doc`; do not describe it as a hard deadline.
+- [ ] **The deadline drains gracefully; it does not terminate at expiry.** The plan first said both, and they are incompatible: if the terminal fires at expiry then `__release__/1` kills the running workers and `drain/1` was pointless — `shutdown/1` would do. The spec settles it: the deadline means *stop starting new work*, and is "deliberately not described as a bound on time-to-terminal". So on expiry: `Dispatcher.drain/1`, no new round, and the terminal `{:error, %Error{reason: :timeout}}` fires when the dispatcher answers `{:cancelled, _}`.
+- [ ] Consequently the terminal event can arrive later than the deadline by as much as the longest running tool has left. Say so in the `@doc`; do not describe it as a hard deadline.
+- [ ] Decide here whether the skipped tool uses surface anywhere. Task 1 deliberately shipped `drain/1` without a `skipped/1`, because `Agent.Error` has no field for them and extending it would touch the synchronous path. If they should surface, this is the task that knows where; if not, say so and leave the queue unread.
 - [ ] A timer that has already fired cannot be unfired: the race is settled by state, and the first terminal transition processed wins. Test a timer firing after `{:done, _}` and assert no second terminal event.
 - [ ] Mutation: remove the timer cancellation on the terminal path → the late-timer test must fail.
 
