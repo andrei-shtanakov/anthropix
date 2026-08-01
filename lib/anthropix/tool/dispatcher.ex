@@ -5,28 +5,52 @@ defmodule Anthropix.Tool.Dispatcher do
 
   alias Anthropix.Tool
 
-  defstruct [:tools, :max_concurrency, queue: [], active: %{}, results: %{}, mode: :running]
+  defstruct [
+    :ref,
+    :tools,
+    :max_concurrency,
+    queue: [],
+    active: %{},
+    monitors: %{},
+    results: %{},
+    mode: :running
+  ]
 
   @type t() :: %__MODULE__{}
 
+  # `ref` namespaces every message this dispatcher sends itself, and `monitors`
+  # maps monitor_ref -> pid for the entries it is currently watching.
+  #
+  # Both exist so a driver can receive **selectively**. A blocking driver runs
+  # in the caller's own process, so an unselective `receive` would consume and
+  # silently discard every unrelated message that process owns — including
+  # monitor replies belonging to the caller's own code. Matching on `ref`
+  # claims exactly this dispatcher's traffic; matching a `:DOWN` only when its
+  # monitor_ref is in `monitors` claims exactly the deaths it is watching for.
+  # Everything else stays in the mailbox, where it belongs.
+
   @doc """
-  Starts as many tools as the window allows and folds the result the way
-  `handle/2` would.
+  Starts as many tools as the window allows and returns the state.
 
-  Nothing is waited on: every outcome arrives later as a message, and
-  `handle/2` folds it in. That is what lets one implementation serve both a
-  blocking driver and a GenServer.
+  Nothing is waited on: every outcome arrives later as a message, and `handle/2`
+  folds it in. That is what lets one implementation serve both a blocking driver
+  and a GenServer.
 
-  Returns `{:continue, state}` when at least one tool is still running, or
-  `{:complete, results}` when the batch is already settled with nothing left
-  to wait on — every `tool_use` named an unknown tool, for instance, never
-  spawns anything, so there would be no message for a caller to wait for.
+  Returns the same shape as `handle/2`, because a batch can finish without ever
+  spawning anything: if every `tool_use` names a tool that does not exist, the
+  results are all error results and no message will ever arrive. A bare state
+  return would leave the driver waiting forever for a message nothing sends.
   """
   @spec start([map()], [Tool.t()], pos_integer()) :: {:continue, t()} | {:complete, [map()]}
   def start(tool_uses, tools, max_concurrency) do
-    queue = Enum.with_index(tool_uses) |> Enum.map(fn {use, index} -> {index, use} end)
+    queue = Enum.with_index(tool_uses, fn use, index -> {index, use} end)
 
-    %__MODULE__{tools: tools, max_concurrency: max_concurrency, queue: queue}
+    %__MODULE__{
+      ref: make_ref(),
+      tools: tools,
+      max_concurrency: max_concurrency,
+      queue: queue
+    }
     |> fill()
     |> settle()
   end
@@ -37,9 +61,25 @@ defmodule Anthropix.Tool.Dispatcher do
   `active` is keyed by the worker's pid: the parent has it from `spawn_monitor`,
   the worker has it as `self()`, and `:DOWN` carries it too — so all three
   message kinds look up the same way with no handshake to arrange.
+
+  Every message this dispatcher sends itself is wrapped `{ref, payload}`, so a
+  driver can claim its traffic and nothing else. `handle/2` unwraps the envelope
+  before dispatching on the payload.
   """
   @spec handle(t(), term()) :: {:continue, t()} | {:complete, [map()]} | {:cancelled, t()}
-  def handle(%__MODULE__{} = state, {pid, {:outcome, outcome}}) when is_pid(pid) do
+  def handle(%__MODULE__{ref: ref} = state, {ref, payload}), do: handle_payload(state, payload)
+
+  # A :DOWN is not ours to interpret unless we are the ones monitoring it. The
+  # guard is on monitor_ref rather than pid: monitor refs are unique for the
+  # life of the VM, so a caller's own monitor on the same pid cannot collide.
+  def handle(%__MODULE__{monitors: monitors} = state, {:DOWN, monitor_ref, :process, pid, reason})
+      when is_map_key(monitors, monitor_ref) do
+    handle_down(state, monitor_ref, pid, reason)
+  end
+
+  def handle(%__MODULE__{} = state, _other), do: {:continue, state}
+
+  defp handle_payload(%__MODULE__{} = state, {pid, {:outcome, outcome}}) when is_pid(pid) do
     case Map.fetch(state.active, pid) do
       # Already settled — a reply that raced its own timeout, or a stale message
       # from a round that is over. The entry is gone, so it is ignored. This is
@@ -64,7 +104,7 @@ defmodule Anthropix.Tool.Dispatcher do
     end
   end
 
-  def handle(%__MODULE__{} = state, {:tool_timeout, pid}) do
+  defp handle_payload(%__MODULE__{} = state, {:tool_timeout, pid}) do
     case Map.fetch(state.active, pid) do
       :error ->
         settle(state)
@@ -74,8 +114,7 @@ defmodule Anthropix.Tool.Dispatcher do
 
         # Marked and kept active until the :DOWN is absorbed, so a reply already
         # sitting in the mailbox cannot replace the outcome chosen here. The slot
-        # only frees in the :DOWN clause below — fill/1 is deliberately not
-        # called here.
+        # only frees in handle_down/4 — fill/1 is deliberately not called here.
         entry = %{entry | timed_out: true}
 
         state
@@ -85,7 +124,9 @@ defmodule Anthropix.Tool.Dispatcher do
     end
   end
 
-  def handle(%__MODULE__{} = state, {:DOWN, _ref, :process, pid, reason}) do
+  defp handle_down(%__MODULE__{} = state, monitor_ref, pid, reason) do
+    state = %{state | monitors: Map.delete(state.monitors, monitor_ref)}
+
     case Map.fetch(state.active, pid) do
       :error ->
         settle(state)
@@ -104,8 +145,6 @@ defmodule Anthropix.Tool.Dispatcher do
         |> settle()
     end
   end
-
-  def handle(%__MODULE__{} = state, _other), do: {:continue, state}
 
   defp fill(%__MODULE__{mode: :draining} = state), do: state
 
@@ -128,11 +167,14 @@ defmodule Anthropix.Tool.Dispatcher do
       tool ->
         input = Map.get(tool_use, "input", %{})
         parent = self()
+        ref = state.ref
 
         {pid, monitor_ref} =
-          spawn_monitor(fn -> send(parent, {self(), {:outcome, run_tool(tool, input)}}) end)
+          spawn_monitor(fn ->
+            send(parent, {ref, {self(), {:outcome, run_tool(tool, input)}}})
+          end)
 
-        timer_ref = Process.send_after(parent, {:tool_timeout, pid}, tool.timeout)
+        timer_ref = Process.send_after(parent, {ref, {:tool_timeout, pid}}, tool.timeout)
 
         entry = %{
           pid: pid,
@@ -144,7 +186,12 @@ defmodule Anthropix.Tool.Dispatcher do
           timed_out: false
         }
 
-        %{state | queue: rest, active: Map.put(state.active, pid, entry)}
+        %{
+          state
+          | queue: rest,
+            active: Map.put(state.active, pid, entry),
+            monitors: Map.put(state.monitors, monitor_ref, pid)
+        }
     end
   end
 

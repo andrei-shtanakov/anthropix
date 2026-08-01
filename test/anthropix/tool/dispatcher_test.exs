@@ -46,24 +46,36 @@ defmodule Anthropix.Tool.DispatcherTest do
 
   # Drives the dispatcher to completion the way a blocking caller would.
   #
-  # start/3 shares handle/2's return shape: {:continue, state} when at least
-  # one tool is still running, {:complete, results} when the batch already
-  # settled without anything left to wait on (e.g. every tool_use named an
-  # unknown tool, so nothing was ever spawned). drain/1 has to check for that
-  # before its first receive — otherwise the no-process case would block
-  # until the flunk timeout, since no message would ever arrive.
+  # It matches start/3's verdict before receiving anything — a batch of
+  # only-unknown tool names is already complete and no message will ever arrive.
+  #
+  # The receive is **selective**, and that is not a detail: an unselective one
+  # would swallow the {:enter, _} / {:leave, _} trace the concurrency test
+  # relies on, leaving an empty mailbox and an assertion that passes on nothing.
+  # It matches only this dispatcher's own ref namespace and only :DOWN messages
+  # for monitors it holds.
   defp drain({:complete, results}), do: results
 
-  defp drain({:continue, state}) do
+  defp drain({:continue, state}), do: drain(state)
+
+  defp drain(%{ref: ref, monitors: monitors} = state) do
     receive do
-      message ->
-        case Dispatcher.handle(state, message) do
-          {:continue, state} -> drain({:continue, state})
-          {:complete, results} -> results
-          {:cancelled, state} -> drain({:continue, state})
-        end
+      {^ref, _payload} = message ->
+        step(state, message)
+
+      {:DOWN, monitor_ref, :process, _pid, _reason} = message
+      when is_map_key(monitors, monitor_ref) ->
+        step(state, message)
     after
       2_000 -> flunk("dispatcher never completed")
+    end
+  end
+
+  defp step(state, message) do
+    case Dispatcher.handle(state, message) do
+      {:continue, state} -> drain(state)
+      {:complete, results} -> results
+      {:cancelled, state} -> drain(state)
     end
   end
 
@@ -118,6 +130,10 @@ defmodule Anthropix.Tool.DispatcherTest do
         end)
 
       assert peak <= 2
+
+      # Guard against the assertion above passing on an empty trace: if drain/1
+      # ever swallows these messages again, this fails first and says why.
+      assert length(trace) == 8, "the enter/leave trace must survive drain/1"
     end
 
     test "an unknown tool name becomes an error result without running anything" do
@@ -162,12 +178,110 @@ defmodule Anthropix.Tool.DispatcherTest do
     end
 
     test "a late reply arriving after a timeout does not replace the timeout result" do
-      # The worker is killed on timeout, but its reply may already be in the
-      # mailbox. The timed-out entry is marked, so the late reply is ignored.
-      tools = [tool("racer", fn _ -> Process.sleep(30) && {:ok, "too late"} end, timeout: 20)]
+      # Driven through handle/2 directly rather than racing a sleep. A worker
+      # killed inside Process.sleep never reaches its send, so a timing-based
+      # version of this test would exercise timeout -> :DOWN -> nothing and
+      # never produce the late reply it is named for — leaving the timed_out
+      # marker pinned by nothing.
+      tools = [tool("racer", fn _ -> {:ok, "too late"} end, timeout: 20)]
 
-      assert [result] = drain(Dispatcher.start([tool_use("toolu_1", "racer")], tools, 1))
+      assert {:continue, state} = Dispatcher.start([tool_use("toolu_1", "racer")], tools, 1)
+      assert [pid] = Map.keys(state.active)
+      ref = state.ref
+
+      # 1. The deadline fires first and chooses the outcome.
+      assert {:continue, state} = Dispatcher.handle(state, {ref, {:tool_timeout, pid}})
+      assert %{timed_out: true} = state.active[pid]
+
+      # 2. The worker's reply lands afterwards and must not win.
+      outcome = {:returned, {:ok, "too late"}}
+      assert {:continue, state} = Dispatcher.handle(state, {ref, {pid, {:outcome, outcome}}})
+      assert %{timed_out: true} = state.active[pid], "the entry must stay until its :DOWN"
+
+      # 3. The :DOWN releases the slot, exactly once.
+      monitor_ref = state.active[pid].monitor_ref
+      down = {:DOWN, monitor_ref, :process, pid, :killed}
+      assert {:complete, [result]} = Dispatcher.handle(state, down)
+
       assert result["content"] == "The tool timed out after 20ms"
+    end
+
+    test "a reply that beats its deadline wins over the timeout" do
+      # The mirror of the late-reply test: same three messages, first two
+      # swapped. A second, still-running tool keeps the batch at {:continue,
+      # _} once the racer settles, so the post-drop state is observable. With
+      # only the racer in flight, its own outcome would finish the whole
+      # batch and collapse handle/2's return to {:complete, results} — which
+      # carries no state — leaving no way to feed it the stale messages below
+      # and actually exercise the lookup-miss branch they are meant to prove.
+      tools = [
+        tool("racer", fn _ -> {:ok, "in time"} end, timeout: 20),
+        tool("pending", fn _ -> Process.sleep(5_000) end)
+      ]
+
+      uses = [tool_use("toolu_racer", "racer"), tool_use("toolu_pending", "pending")]
+
+      assert {:continue, state} = Dispatcher.start(uses, tools, 2)
+      ref = state.ref
+
+      {pid, entry} =
+        Enum.find(state.active, fn {_pid, entry} -> entry.tool_use["id"] == "toolu_racer" end)
+
+      monitor_ref = entry.monitor_ref
+
+      outcome = {:returned, {:ok, "in time"}}
+      assert {:continue, state} = Dispatcher.handle(state, {ref, {pid, {:outcome, outcome}}})
+      assert state.results[entry.index]["content"] == "in time"
+      refute Map.has_key?(state.active, pid)
+
+      # The now-stale timeout is a lookup miss — the entry is genuinely gone
+      # from `active` — and leaves the state untouched.
+      assert {:continue, ^state} = Dispatcher.handle(state, {ref, {:tool_timeout, pid}})
+
+      # The stale :DOWN is a lookup miss too. Its state is not pinned against
+      # the original: handle_down/4 always clears the now-dead monitor_ref
+      # from `monitors` as routine bookkeeping, so that map legitimately
+      # changes. What must not change is `active` and the already-recorded
+      # result — the entry itself is not resurrected or reprocessed.
+      assert {:continue, after_down} =
+               Dispatcher.handle(state, {:DOWN, monitor_ref, :process, pid, :normal})
+
+      assert after_down.active == state.active
+      assert after_down.results == state.results
+      refute Map.has_key?(after_down.monitors, monitor_ref)
+    end
+
+    test "a message for an entry that has already settled is ignored" do
+      # This is what replaces stage one's explicit mailbox flush: a lookup miss
+      # rather than a timing-sensitive receive ... after 0.
+      #
+      # A second, still-running tool keeps the batch at {:continue, _} once
+      # "done" settles, so the duplicate outcome below lands on a state where
+      # the pid is truly absent from `active`. Without it, the single tool's
+      # own outcome would already complete the batch, and replaying the same
+      # deterministic outcome against the pre-drop state would reprocess the
+      # entry from scratch and land on an identical result by coincidence —
+      # proving nothing about the lookup-miss path this test is named for.
+      tools = [
+        tool("done", fn _ -> {:ok, "v"} end),
+        tool("pending", fn _ -> Process.sleep(5_000) end)
+      ]
+
+      uses = [tool_use("toolu_done", "done"), tool_use("toolu_pending", "pending")]
+
+      assert {:continue, state} = Dispatcher.start(uses, tools, 2)
+      ref = state.ref
+
+      {pid, _entry} =
+        Enum.find(state.active, fn {_pid, entry} -> entry.tool_use["id"] == "toolu_done" end)
+
+      outcome = {:returned, {:ok, "v"}}
+      assert {:continue, state} = Dispatcher.handle(state, {ref, {pid, {:outcome, outcome}}})
+      refute Map.has_key?(state.active, pid)
+
+      # A duplicate outcome for the same, now-absent, pid is a lookup miss
+      # and changes nothing.
+      assert {:continue, ^state} = Dispatcher.handle(state, {ref, {pid, {:outcome, outcome}}})
     end
 
     test "no stacktrace reaches the content" do
