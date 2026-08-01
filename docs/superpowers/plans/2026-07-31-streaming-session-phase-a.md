@@ -528,7 +528,7 @@ git commit -m "extract the conversation protocol into a state machine"
 - Consumes: `Machine` (Task 2), `Executor.run/3` (unchanged for now)
 - Produces: `Loop.run/4` — same signature, same behaviour
 
-`Loop` becomes a blocking driver: it owns the network call and nothing else. Its 13 existing tests are the gate — they must pass unchanged, without edits.
+`Loop` becomes a blocking driver: it owns the network call and nothing else. Its 14 existing tests are the gate — they must pass unchanged, without edits.
 
 - [ ] **Step 1: Rewrite the module**
 
@@ -563,8 +563,14 @@ defmodule Anthropix.Agent.Loop do
         results = Executor.run(tool_uses, tools, max_concurrency: state.max_concurrency)
         drive(client, tools, Machine.tools_done(state, results))
 
-      terminal ->
-        terminal
+      # The machine says {:done, result}; run/4's contract is {:ok, result}.
+      # A catch-all passing the terminal tuple straight through would leak the
+      # machine's vocabulary into the public return value.
+      {:done, result} ->
+        {:ok, result}
+
+      {:error, _reason} = error ->
+        error
     end
   end
 end
@@ -573,7 +579,7 @@ end
 - [ ] **Step 2: Run the loop's existing tests unchanged**
 
 Run: `mix test test/anthropix/agent/loop_test.exs`
-Expected: PASS, 13 tests, with no edits to the test file. If a test needs changing, the rewrite altered behaviour — fix the code, not the test.
+Expected: PASS, 14 tests, with no edits to the test file. If a test needs changing, the rewrite altered behaviour — fix the code, not the test.
 
 The budget check lives in `Machine.response/2`, in the branch that authorises a tool round — the same place stage one checked it, reached by the same path. `next_request/1` carries a second check, but only as a guard for `max_iterations: 0` and for a driver that calls it without a response in between; it is not the load-bearing one.
 
