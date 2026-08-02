@@ -28,13 +28,13 @@ defmodule Anthropix.Session do
   `{:error, error}`, or `:cancelled` for one that `cancel/2` ended early.
 
   For every accepted ref, no event follows its terminal one — that much holds
-  unconditionally, by construction: one place clears the ref
-  and emits the terminal event together. A request that crashes still gets
-  one: the session traps exits, so a request Task that dies rather than
-  returning `{:error, _}` — a malformed SSE frame reaching `Jason.decode!/1`
-  inside `Anthropix.chat/2`'s stream handler, for one reachable example —
-  becomes a terminal `{:error, _}` for that ref, and neither the session nor
-  its owner goes down with it.
+  unconditionally, by construction: one place clears the ref and emits the
+  terminal event together. A request that crashes still gets one: the session
+  traps exits, so a request Task that dies rather than returning `{:error, _}`
+  — a malformed SSE frame reaching `Jason.decode!/1` inside
+  `Anthropix.chat/2`'s stream handler, for one reachable example — becomes a
+  terminal `{:error, _}` for that ref, and neither the session nor its owner
+  goes down with it.
 
   The session does not outlive its owner. When the owner exits — for any
   reason, `:normal` and `:kill` included — the session stops and takes its
@@ -181,10 +181,17 @@ defmodule Anthropix.Session do
   they have. When they have, the request's terminal event is `:cancelled`,
   and the session is free.
 
-  Cancelling anything other than the request running right now — a ref that
-  has already ended, or one that was never this session's — returns `:ok` and
-  does nothing. A second `cancel/2` for the same ref is therefore a no-op, not
-  a second terminal event.
+  Cancelling anything other than the request running right now — a ref whose
+  request has already ended, or one that was never this session's — returns
+  `:ok` and does nothing.
+
+  Cancelling the same request again while it is still draining is not that
+  case: until its terminal event it is still the request running right now,
+  which is what makes the session busy. It is a no-op for a different reason
+  — a second cancel finds nothing left to stop, the queue being empty already
+  and the running tools not cancellation's to interrupt. So a caller who
+  presses cancel again during a long drain still gets exactly one terminal
+  event.
   """
   @spec cancel(GenServer.server(), reference()) :: :ok
   def cancel(session, ref) when is_reference(ref) do
@@ -249,9 +256,18 @@ defmodule Anthropix.Session do
 
   # Repeating `ref` across the two arguments is a match constraint, not a
   # rebind: only the request running right now can be cancelled. Every other
-  # ref — one whose request has ended, one from elsewhere — falls to the
-  # tolerant clause below, which is what makes a second `cancel/2` a no-op
-  # rather than a second terminal event.
+  # ref — one whose request has ended, one that was never this session's —
+  # falls to the tolerant clause below.
+  #
+  # A repeat `cancel/2` inside the drain window is not one of those, and it
+  # would be easy to record it as one. `ref` stays set until the terminal —
+  # that is exactly what keeps the busy clause above refusing `send/3` for
+  # the whole drain — so the cancelled request is still the request running
+  # right now, and the repeat matches *this* clause and re-enters
+  # `cancel_request/1`. What absorbs it there is `Dispatcher.cancel/1` being
+  # idempotent: `mode` is already `:draining` and the queue already empty, so
+  # it changes nothing, and `settle/1` answers `{:continue, _}` while a worker
+  # is still active. One terminal event either way.
   def handle_call({:cancel, ref}, _from, %{ref: ref} = state) do
     {_, state} = cancel_request(state)
     {:reply, :ok, state}
@@ -530,6 +546,16 @@ defmodule Anthropix.Session do
       {:continue, dispatcher} ->
         {:noreply, %{state | dispatcher: dispatcher}}
 
+      # Contract coverage, not a path this session can take. Cancelling
+      # answers `{:cancelled, _}` only for a batch with nothing active, and a
+      # dispatcher stored here always has something active: `start/3` and
+      # `handle/2` both run `fill/1` before `settle/1`, so an empty active set
+      # in `:running` mode means an empty queue too and settles as
+      # `{:complete, _}` — never as the `{:continue, _}` that is the only
+      # verdict this session stores. The clause stays because
+      # `Dispatcher.cancel/1` promises two verdicts and that a driver need
+      # never read `active` to tell which it got; dropping it would turn a
+      # later change in that invariant into a `FunctionClauseError` here.
       {:cancelled, dispatcher} ->
         terminate_request(%{state | dispatcher: dispatcher}, :cancelled)
     end
