@@ -391,12 +391,14 @@ defmodule Anthropix.SessionTest do
       # do not stand in the same relation to being gated, and one word for
       # both hides it:
       #
-      #   * the %Dispatcher{ref: ref} constraint has no gate in the tree
-      #     today, and cannot yet have one: nothing here produces a two-tuple
-      #     carrying an observable effect mid tool round, so dropping the
-      #     constraint is unobservable rather than merely unpinned. A gate
-      #     becomes constructible once such a message exists. Forward
-      #     reference — no such test is written.
+      #   * the %Dispatcher{ref: ref} constraint is gated, but elsewhere. The
+      #     request deadline is the two-tuple that carries an observable effect
+      #     mid tool round, which is what made a gate constructible at all:
+      #     "a deadline that passes mid tool round drains rather than
+      #     terminating at once", in the deadlines block below, is what fails
+      #     when the constraint is dropped. This test does not — a three-tuple
+      #     exit falls past the widened clause too — which is why the gate is
+      #     named there and only pointed at from here.
       #   * the is_map_key(monitors, _) guard is gated nowhere, by design, and
       #     is not waiting on anything. Dispatcher.handle/2 carries the same
       #     guard, so dropping the session's copy changes which of two no-ops
@@ -1019,6 +1021,151 @@ defmodule Anthropix.SessionTest do
 
       assert {:ok, ref} = Session.send(pid, "Hello.")
       assert_receive {:anthropix, ^pid, ^ref, {:done, %Result{}}}, 1_000
+    end
+  end
+
+  describe "a drain with two claims on it" do
+    # `cancel/2` and the deadline both end a request by draining the same
+    # dispatcher, and they name different terminals. Whichever starts the drain
+    # decides; the other, landing inside it, changes nothing. Nothing else in
+    # the suite sends both to one request — the deadline tests never cancel and
+    # the cancel tests arm no deadline — so both orderings are constructed here.
+    #
+    # A tool round for the drain to happen in, held open by the gate. Every
+    # round answers with a tool call — `:messages_tools` is turn-agnostic,
+    # unlike the turn-keyed `{:agent, :weather}` — so a drain that failed to
+    # stop the conversation would go straight on to another round, and the
+    # turn count each request reports is what says whether it did.
+    defp contested_drain_session(test_pid) do
+      plug = fn conn ->
+        opts = Plug.Parsers.init(parsers: [:json], json_decoder: Jason)
+        conn = Plug.Parsers.call(conn, opts)
+        turns = length(conn.body_params["messages"])
+        Kernel.send(test_pid, {:request, turns, conn.body_params["messages"]})
+        Mock.stream(conn, :messages_tools)
+      end
+
+      Mock.client(plug) |> start_session(tools: [gated_tool(test_pid)])
+    end
+
+    # What a drained request's events have to show, whichever claim named the
+    # terminal: the round was genuinely live (a tool call went out), nothing of
+    # it was reported (the tool ran, and its result reaches no one), no further
+    # round started, and the terminal is the expected one and comes last. The
+    # text deltas `:messages_tools` streams ahead of its tool call are not the
+    # point here and are deliberately not enumerated.
+    defp assert_drained(events, :cancelled) do
+      assert List.last(events) == :cancelled
+      assert_drain_shape(events)
+    end
+
+    defp assert_drained(events, :timeout) do
+      assert {:error, %Anthropix.Agent.Error{reason: :timeout}} = List.last(events)
+      assert_drain_shape(events)
+    end
+
+    defp assert_drain_shape(events) do
+      assert Enum.any?(events, &match?({:tool_call, _id, "get_weather", _input}, &1))
+      refute Enum.any?(events, &match?({:tool_result, _id, _name, _status}, &1))
+      refute Enum.any?(events, &match?({:round, 2}, &1))
+    end
+
+    test "a deadline landing inside a cancel's drain leaves the terminal :cancelled" do
+      test_pid = self()
+      pid = contested_drain_session(test_pid)
+
+      {:ok, ref} = Session.send(pid, "What is the weather in London?", timeout: 60_000)
+      assert_receive {:request, 1, _messages}, 500
+      assert_receive {:tool_gate, gate_pid}, 1_000
+
+      # The cancel starts the drain, so the cancel names the terminal.
+      assert :ok = Session.cancel(pid, ref)
+
+      # And the deadline lands inside that drain. Nothing disarmed its timer —
+      # only a terminal does that, and this request has not reached one — so
+      # this is the message the timer itself would deliver. `cancel/2` is a
+      # call, so it has been handled by the time it returns: the ordering is
+      # the mailbox's, not the scheduler's.
+      assert {^ref, _timer} = :sys.get_state(pid).deadline
+      Kernel.send(pid, {:deadline, ref})
+
+      Kernel.send(gate_pid, :release)
+
+      assert_drained(collect_until_cancelled(pid, ref), :cancelled)
+
+      assert drain_anthropix(pid, ref) == []
+      refute_received {:request, 3, _messages}
+    end
+
+    test "a cancel landing inside a deadline's drain leaves the terminal a timeout" do
+      test_pid = self()
+      pid = contested_drain_session(test_pid)
+
+      {:ok, ref} = Session.send(pid, "What is the weather in London?", timeout: 60_000)
+      assert_receive {:request, 1, _messages}, 500
+      assert_receive {:tool_gate, gate_pid}, 1_000
+
+      # The deadline starts the drain this time, so it is the deadline that
+      # names the terminal.
+      assert {^ref, _timer} = :sys.get_state(pid).deadline
+      Kernel.send(pid, {:deadline, ref})
+
+      # And the cancel lands inside that drain. Both messages come from this
+      # process to that one, so they are handled in the order they were sent —
+      # and `cancel/2` blocks for its reply, which cannot be built until the
+      # deadline ahead of it has been handled.
+      assert :ok = Session.cancel(pid, ref)
+
+      Kernel.send(gate_pid, :release)
+
+      assert_drained(collect_until_terminal(pid, ref), :timeout)
+
+      assert drain_anthropix(pid, ref) == []
+      refute_received {:request, 3, _messages}
+    end
+
+    test "a drained request's outcome does not carry into the next request" do
+      # The other half of "whichever started the drain decides": the decision
+      # is a property of one request, so the terminal it settled on must not be
+      # waiting for the next request that drains. Two requests, drained the two
+      # different ways, in one session.
+      test_pid = self()
+      pid = contested_drain_session(test_pid)
+
+      {:ok, ref1} = Session.send(pid, "What is the weather in London?")
+      assert_receive {:request, 1, _messages}, 500
+      assert_receive {:tool_gate, first_gate}, 1_000
+
+      assert :ok = Session.cancel(pid, ref1)
+      Kernel.send(first_gate, :release)
+
+      assert_drained(collect_until_cancelled(pid, ref1), :cancelled)
+
+      # The cancelled round was committed to no history, so the second request
+      # carries the two user turns and nothing between them: 2, not 3.
+      {:ok, ref2} = Session.send(pid, "And now?", timeout: 60_000)
+      assert_receive {:request, 2, _messages}, 500
+      assert_receive {:tool_gate, second_gate}, 1_000
+
+      assert {^ref2, _timer} = :sys.get_state(pid).deadline
+      Kernel.send(pid, {:deadline, ref2})
+
+      Kernel.send(second_gate, :release)
+
+      # Named before it is collected: the failure this guards against is the
+      # *previous* request's terminal arriving for this one, and
+      # `collect_until_terminal/3` does not stop at `:cancelled`, so without
+      # this the symptom would only ever be a terminal that never came.
+      refute_receive {:anthropix, ^pid, ^ref2, :cancelled}, 200
+
+      assert_drained(collect_until_terminal(pid, ref2), :timeout)
+
+      assert drain_anthropix(pid, ref2) == []
+
+      # Neither round was answered: request 1's would have gone out carrying 3
+      # turns, request 2's carrying 4.
+      refute_received {:request, 3, _messages}
+      refute_received {:request, 4, _messages}
     end
   end
 

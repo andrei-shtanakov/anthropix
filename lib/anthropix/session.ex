@@ -172,6 +172,10 @@ defmodule Anthropix.Session do
   terminal event can arrive later than the deadline — by as much as the longest
   tool already in flight has left — and the session stays busy until it does.
 
+  Unless `cancel/2` got there first. The two end a request the same way, and
+  whichever of them lands first names the terminal; the other, landing while
+  that drain is still running, changes nothing and adds no second event.
+
   Raises `ArgumentError` for a `:timeout` that is neither `:infinity` nor a
   positive integer. The check runs in the calling process, so a bad option
   fails the caller and leaves the session untouched.
@@ -208,6 +212,11 @@ defmodule Anthropix.Session do
   it while those tools drain, and `send/3` returns `{:error, :busy}` until
   they have. When they have, the request's terminal event is `:cancelled`,
   and the session is free.
+
+  Unless the request's own deadline got there first — see `send/3`'s
+  `:timeout`. The two end a request the same way, and whichever of them lands
+  first names the terminal; a cancel landing while a deadline's drain is
+  already running still returns `:ok`, and still changes nothing.
 
   Cancelling anything other than the request running right now — a ref whose
   request has already ended, or one that was never this session's — returns
@@ -626,8 +635,13 @@ defmodule Anthropix.Session do
       # `Dispatcher.cancel/1` promises two verdicts and that a driver need
       # never read `active` to tell which it got; dropping it would turn a
       # later change in that invariant into a `FunctionClauseError` here.
+      #
+      # It goes through `first_outcome/2` for the same reason it exists at all.
+      # If that invariant ever does change, this is reachable inside a drain a
+      # deadline started, and naming the terminal outright here would be the
+      # one line that renamed it.
       {:cancelled, dispatcher} ->
-        terminate_request(%{state | dispatcher: dispatcher}, :cancelled)
+        terminate_request(%{state | dispatcher: dispatcher}, first_outcome(state, :cancelled))
     end
   end
 
@@ -660,11 +674,13 @@ defmodule Anthropix.Session do
       {:continue, dispatcher} ->
         {:noreply, draining(state, dispatcher, outcome)}
 
-      # Contract coverage, not a path this session can take, for exactly the
-      # reason spelled out against the same clause in `cancel_request/1`: a
-      # dispatcher stored here always has something active.
+      # Contract coverage, not a path this session can take, and through
+      # `first_outcome/2` for the same reasons as its twin in
+      # `cancel_request/1`: a dispatcher stored here always has something
+      # active, and if that ever stops being so this must not be the line that
+      # renames a terminal a cancel had already settled.
       {:cancelled, dispatcher} ->
-        terminate_request(%{state | dispatcher: dispatcher}, outcome)
+        terminate_request(%{state | dispatcher: dispatcher}, first_outcome(state, outcome))
     end
   end
 
@@ -675,8 +691,14 @@ defmodule Anthropix.Session do
   # nothing reads; the tools already running are not cancellation's to
   # interrupt either, so it changes nothing else, and renames nothing.
   defp draining(state, dispatcher, outcome) do
-    %{state | dispatcher: dispatcher, drain_outcome: state.drain_outcome || outcome}
+    %{state | dispatcher: dispatcher, drain_outcome: first_outcome(state, outcome)}
   end
+
+  # The first claim on a drain names the terminal, and every place that could
+  # name one goes through here rather than deciding for itself. `nil` is what
+  # says no drain is under way — `terminate_request/2` restores it, so the
+  # decision belongs to one request and cannot be inherited by the next.
+  defp first_outcome(state, outcome), do: state.drain_outcome || outcome
 
   # One place decides that a request is over, so "exactly one terminal event"
   # is a property of the code rather than a rule every branch has to remember.
