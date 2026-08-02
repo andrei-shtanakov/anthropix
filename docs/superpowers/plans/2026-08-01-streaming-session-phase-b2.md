@@ -516,8 +516,21 @@ Under `trap_exit`, a supervisor's `:shutdown` now reaches `terminate/2`. Constru
 - [ ] Stop the SSE request immediately; start no further tools and no further round; let running tools finish or hit their own timeout; **discard** results that arrive during draining; emit no further intermediate events; when the round has drained, emit `:cancelled` and free the session.
 - [ ] `{:error, :busy}` while draining — `send/3` must refuse, and a test must construct the draining window rather than hope for it.
 - [ ] Add the `{:cancelled, _}` branch to `dispatch/2`, and delete the comment saying B2 will add it.
-- [ ] **Carries C3's second gate:** "cancelling a live SSE round kills the stream task" — the mutation is removing `Task.shutdown` from `__release__/1`, which Task 3 could not pin.
-- [ ] **The "discard results during draining" mutation has no production code to remove — re-aim it.** Pre-flight established why: `:tool_result` events are emitted only in `tools_done/2`, reached only on `{:complete, _}`, and `Dispatcher.settle/1`'s `:complete` clause is guarded `mode: :running` (`dispatcher.ex:304`). In `:draining`, `{:complete, _}` is unreachable **by construction inside the dispatcher**, so the session will have no rule to delete. Either aim the mutation at `dispatcher.ex:304` — relax `mode: :running` to `_` — or drop it and state that the property is structural rather than enforced. Decide during the task, and say which in the report.
+- [ ] **Carries C3's second gate: a real live-SSE cancel, not a state injection.** Task 3 could not pin the `Task.shutdown` half because nothing terminated a live stream round — its injected `stream_task` was nilled by the result clause before release ever ran. `cancel/2` is the first genuine user route to that transition, so build it as one, in this order:
+
+  1. a gated stream task confirms it has started **and is still alive**;
+  2. `cancel/2` is accepted for the active ref;
+  3. `Task.shutdown` ends **that** task — assert on its pid, monitored beforehand;
+  4. exactly one `:cancelled` reaches the subscriber;
+  5. late stream messages never reach the subscriber;
+  6. **the mutation:** removing `Task.shutdown` from `__release__/1` leaves the task alive and the test fails.
+
+  No `:sys.replace_state` jig here. If the test needs one, the user-facing route is not real and that is a finding to report, not to work around.
+- [ ] **The "discard results during draining" mutation: the old target does not exist. Aim it at `Dispatcher.settle/1` instead.** There is no `{:complete, _}` rule in `Session` to delete — `:tool_result` events come only from `tools_done/2`, reached only on `{:complete, _}`, and a draining dispatcher never returns that verdict. **Do not record the property as merely "structural" and move on.** The integration test must prove that a wrong dispatcher verdict cannot leak into the session's protocol.
+
+  **The mutation, precisely.** `settle/1`'s `:draining` clause (`dispatcher.ex:301`) sits *above* the `:complete` clause, so relaxing the latter's `mode: :running` guard alone changes nothing — control never reaches it. The mutation must remove the distinction between draining and running when an emptied batch settles, so that a **draining** dispatcher answers `{:complete, results}`. **Before running any session test, confirm the mutated dispatcher actually returns `{:complete, _}` while draining** — a mutation that only looks edited, and still answers `{:cancelled, _}`, produces a green run that means nothing. Say in the report how you confirmed it.
+
+  **What the session test must then catch**, all observable, none by inspection: after an accepted cancel, `Machine.tools_done/2` is not called, no next round starts, no `:tool_result` and no `{:done, _}` are emitted, and the request's single terminal outcome is `:cancelled`.
 
 Cancel uses `Dispatcher.cancel/1`, which clears the queue. Task 1's `drain/1` is the deadline's, not cancellation's — do not confuse them.
 
