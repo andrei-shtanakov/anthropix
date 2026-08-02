@@ -8,7 +8,8 @@ defmodule Anthropix.Session do
 
   The session is linked to the process that starts it and holds one request at
   a time. `send/3` returns immediately with a reference that identifies that
-  request in every event it produces.
+  request in every event it produces. `start_link/2` lists the options a
+  session takes.
 
   ## Events
 
@@ -25,7 +26,9 @@ defmodule Anthropix.Session do
       {:anthropix, session, ref, :cancelled}
 
   A request ends in exactly one of three ways — `{:done, result}`,
-  `{:error, error}`, or `:cancelled` for one that `cancel/2` ended early.
+  `{:error, error}`, or `:cancelled` for one that `cancel/2` ended early. A
+  subscriber has to handle all three: a loop that waits only for
+  `{:done, _}` hangs on the other two.
 
   For every accepted ref, no event follows its terminal one — that much holds
   unconditionally, by construction: one place clears the ref and emits the
@@ -36,35 +39,114 @@ defmodule Anthropix.Session do
   terminal `{:error, _}` for that ref, and neither the session nor its owner
   goes down with it.
 
-  The session does not outlive its owner. When the owner exits — for any
-  reason, `:normal` and `:kill` included — the session stops and takes its
-  in-flight request and any running tool workers with it.
-
-  What can be left behind is the tool workers, and only when the *session
-  itself* is killed with `:kill`. They are monitored rather than linked, so
-  nothing kills them implicitly; the session kills them on its way out, and
-  `:kill` is the one signal it cannot trap and so has no way out to do it on.
-  Stop a session with `GenServer.stop/1`, or from a supervisor whose child
-  spec shuts it down rather than brutally killing it.
+  `{:done, result}` carries an `Anthropix.Agent.Result` and `{:error, error}`
+  an `Anthropix.Agent.Error`. Both are per request, not per session: every
+  `send/3` starts on a fresh state machine, so `result.usage` sums the token
+  counts of that one request's rounds and nothing earlier. It does **not**
+  accumulate across `send/3` — total the session's spend yourself if you want
+  one. `:max_iterations` counts the same way: it is a cap per request, and
+  each request starts the count at zero.
 
   `{:tool_result, _, _, :ok | :error}` carries no payload — enough to render
   "✓ get_weather" without putting tool output in a UI or a log by default.
   **This is noise reduction, not a security boundary:** `{:done, result}`
   carries the whole conversation, tool results included.
 
+  ## Ending a request early
+
+  Two things end a request before the model is finished with it: `cancel/2`,
+  and a `:timeout` given to `send/3`. They work the same way, and that way is
+  *stop starting new work* — **neither is a bound on how long the request
+  takes to end.**
+
+  The API request stops at once, and nothing further is started: no queued
+  tool, no next round, no further intermediate event. Tools already running
+  are left alone to finish or to reach their own timeout, and their results
+  are collected and discarded. Only when that drain ends does the terminal
+  event arrive. So it can land later than the deadline — by as much as the
+  longest tool already in flight has left — and `send/3` answers
+  `{:error, :busy}` until it does. Code that treats `:timeout` as a hard
+  deadline on the terminal event will be wrong in production; bound the tools
+  themselves (`Anthropix.Tool`'s `:timeout`) if that is what you need.
+
+  `cancel/2` ends the request `:cancelled`; a deadline ends it
+  `{:error, %Anthropix.Agent.Error{reason: :timeout}}`. When both touch one
+  request, whichever claimed the drain first names the terminal — the second,
+  landing while that drain is still running, changes nothing and adds no
+  second event. See `send/3` and `cancel/2` for the rest.
+
+  ## Lifetime
+
+  The session does not outlive its owner. When the owner exits — for any
+  reason, `:normal` and `:kill` included — the session stops and takes its
+  in-flight request and any running tool workers with it.
+
+  That cleanup runs in `terminate/2`, and `terminate/2` is best effort.
+  `GenServer.stop/1`, an owner exit of any reason, and a supervisor's
+  `:shutdown` all reach it. A `:kill` sent to the *session itself* does not,
+  and cannot be made to — `:kill` is untrappable by design. The request Task
+  is linked and dies with the session either way, but the tool workers are
+  monitored rather than linked, so nothing kills them implicitly and a session
+  killed outright leaves them running. Nothing in this module closes that gap:
+  an unconditional cleanup guarantee needs a supervising process, and this
+  module does not provide one.
+
+  So stop a session with `GenServer.stop/1`, or from a supervisor whose child
+  spec shuts it down rather than brutally killing it — see `start_link/2` for
+  the child spec a session needs.
+
   ## Example
 
-      {:ok, session} = Anthropix.Session.start_link(client,
-        subscriber: self(),
-        max_iterations: 10,
-        model: "claude-sonnet-4-20250514",
-        max_tokens: 1024
-      )
+      weather =
+        Anthropix.Tool.new!(
+          name: "get_weather",
+          description: "Fetches current weather for a location.",
+          input_schema: %{
+            "type" => "object",
+            "properties" => %{"location" => %{"type" => "string"}},
+            "required" => ["location"]
+          },
+          function: &MyApp.Weather.fetch/1
+        )
+
+      {:ok, session} =
+        Anthropix.Session.start_link(Anthropix.init(),
+          subscriber: self(),
+          tools: [weather],
+          max_iterations: 10,
+          model: "claude-sonnet-4-20250514",
+          max_tokens: 1024
+        )
 
       {:ok, ref} = Anthropix.Session.send(session, "What is the weather in London?")
 
-      receive do
-        {:anthropix, ^session, ^ref, {:done, result}} -> Anthropix.Agent.Result.text(result)
+      await(session, ref)
+
+  The loop pins the ref, and answers every terminal rather than only the one
+  it hopes for. In a module of your own:
+
+      defp await(session, ref) do
+        receive do
+          {:anthropix, ^session, ^ref, {:text_delta, text}} ->
+            IO.write(text)
+            await(session, ref)
+
+          {:anthropix, ^session, ^ref, {:tool_call, _id, name, _input}} ->
+            IO.puts("calling " <> name)
+            await(session, ref)
+
+          {:anthropix, ^session, ^ref, {:done, result}} ->
+            {:ok, Anthropix.Agent.Result.text(result)}
+
+          {:anthropix, ^session, ^ref, {:error, error}} ->
+            {:error, error}
+
+          {:anthropix, ^session, ^ref, :cancelled} ->
+            {:error, :cancelled}
+
+          {:anthropix, ^session, ^ref, _event} ->
+            await(session, ref)
+        end
       end
   """
 
@@ -128,13 +210,48 @@ defmodule Anthropix.Session do
   @doc """
   Starts a session linked to the calling process.
 
-  `opts` carries the session's own options — `:tools`, `:subscriber`,
-  `:max_iterations`, `:max_concurrency`, `:emit_thinking` — and, alongside
-  them, the base API params: `:model`, `:system`, `:max_tokens` and the rest.
+  `opts` carries the session's own options, listed below, and — alongside them
+  — the base API params: `:model`, `:system`, `:max_tokens` and the rest, the
+  same keys `Anthropix.chat/2` takes.
 
   The API params are fixed for the life of the session. `send/3` varies only
   the message; a conversation that needs a different model or system prompt is
   a different session.
+
+  ## Options
+
+  #{@options_schema |> NimbleOptions.docs() |> String.replace("\n\n", "\n")}
+
+  `:max_iterations` is the only required one. It is a cap per request rather
+  than per session: each `send/3` starts the count at zero.
+
+  These five keys are the whole of the session's own options, and everything
+  else in `opts` is an API param. A misspelled option is therefore not caught
+  here — it reaches `Anthropix.chat/2` on the first `send/3`, and that
+  request's terminal event is
+
+      {:error, %Anthropix.Agent.Error{reason: %NimbleOptions.ValidationError{}}}
+
+  An option that *is* recognised but invalid — a missing `:max_iterations`, a
+  `:subscriber` that is not a pid — is caught, but in `init/1` rather than in
+  the caller, so `start_link/2` returns
+  `{:error, {%NimbleOptions.ValidationError{}, _stacktrace}}` instead of
+  raising. Only a caller that traps exits sees that: the session is linked, so
+  the failed start also sends the caller an exit signal with the same reason,
+  and a caller that does not trap exits dies with it. (`send/3` is the other
+  way round — it validates `:timeout` in the calling process and raises
+  there.)
+
+  ## Supervision
+
+  `use GenServer` generates a `child_spec/1` that calls `start_link/1`, which
+  this module does not define, so a supervised session needs its own:
+
+      %{id: :my_session, start: {Anthropix.Session, :start_link, [client, opts]}}
+
+  Leave `:shutdown` at its default rather than setting `:brutal_kill`: a
+  brutally killed session never reaches `terminate/2` and leaves its tool
+  workers running. See the module docs on lifetime.
   """
   @spec start_link(Anthropix.client(), keyword()) :: GenServer.on_start()
   def start_link(client, opts) do
