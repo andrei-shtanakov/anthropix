@@ -668,6 +668,208 @@ defmodule Anthropix.SessionTest do
     end
   end
 
+  describe "cancel/2" do
+    # `:cancelled` is a terminal event like `{:done, _}` and `{:error, _}`, so
+    # the same questions have to be asked of it: what reached the subscriber,
+    # in what order, and was there exactly one terminal.
+    # `collect_until_terminal/3` in the "terminality" block stops at the other
+    # two, so this stops at this one; `drain_anthropix/2` is shared with that
+    # block unchanged, and is what says nothing followed.
+    defp collect_until_cancelled(pid, ref, acc \\ []) do
+      receive do
+        {:anthropix, ^pid, ^ref, :cancelled} -> Enum.reverse([:cancelled | acc])
+        {:anthropix, ^pid, ^ref, payload} -> collect_until_cancelled(pid, ref, [payload | acc])
+      after
+        2_000 ->
+          flunk(
+            ":cancelled for #{inspect(ref)} never arrived; collected #{inspect(Enum.reverse(acc))}"
+          )
+      end
+    end
+
+    test "cancelling a live stream round kills its request task and ends the request" do
+      # A request terminal that reaches a stream Task still running. Two
+      # tests already kill one — "stopping the session kills the stream task
+      # it was running" and the owner-exit row under "signals" — but both
+      # reach `__release__/1` through `terminate/2`, with the session itself
+      # going away. This reaches it through `terminate_request/2`, on a
+      # session that stays up and goes on serving requests, which nothing
+      # before `cancel/2` could: every terminal that already existed had
+      # either no request Task or one that had already died.
+      # Measured: with `state = __release__(state)` removed from
+      # `terminate_request/2`, those two stay green and this one fails.
+      #
+      # And it is a user-facing route throughout — `:sys.get_state/1` below
+      # reads the session's state, nothing is written into it.
+      test_pid = self()
+      pid = Mock.client(gated_stream(test_pid)) |> start_session([])
+
+      {:ok, ref} = Session.send(pid, "Write a haiku about the sky.")
+      assert_receive {:request_started, task_pid}, 500
+
+      # Holding the gate, not finishing: what the cancel has to end is a
+      # request that is still running when it lands.
+      assert Process.alive?(task_pid)
+      assert %Task{pid: ^task_pid} = task = :sys.get_state(pid).stream_task
+      task_down = Process.monitor(task_pid)
+
+      assert :ok = Session.cancel(pid, ref)
+
+      # `Task.shutdown/2` inside `__release__/1` is the only thing that ends
+      # this task: it is linked to a session that stays up, and the plug it is
+      # running holds the gate for two seconds before raising. Remove that
+      # call and the task is still alive here.
+      assert_receive {:DOWN, ^task_down, :process, ^task_pid, _reason}, 1_000
+
+      assert collect_until_cancelled(pid, ref) == [:started, {:round, 1}, :cancelled]
+
+      # A late delta and a late result, in the shapes the request Task itself
+      # sends them. Both clauses are pinned on `stream_task`, which release
+      # nilled, so neither can be attributed to a request that is over — the
+      # second would otherwise emit a second terminal event.
+      Kernel.send(
+        pid,
+        {task_pid,
+         {:data,
+          %{
+            "type" => "content_block_delta",
+            "delta" => %{"type" => "text_delta", "text" => "late"}
+          }}}
+      )
+
+      Kernel.send(pid, {task.ref, {:error, :late}})
+
+      # A round-trip through the session: both messages above have been
+      # handled by the time this returns, and the request slot is free.
+      assert :sys.get_state(pid).ref == nil
+
+      assert drain_anthropix(pid, ref) == []
+
+      # Any ref, not just this one — a spurious terminal after the ref was
+      # cleared would carry `nil`.
+      refute_received {:anthropix, ^pid, _any_ref, _payload}
+    end
+
+    test "cancelling a ref that is not the active request is accepted and does nothing" do
+      test_pid = self()
+      pid = Mock.client(gated_stream(test_pid)) |> start_session([])
+
+      {:ok, ref} = Session.send(pid, "Write a haiku about the sky.")
+      assert_receive {:request_started, task_pid}, 500
+
+      assert :ok = Session.cancel(pid, make_ref())
+
+      # The live request is untouched: released, it finishes normally, and
+      # `:cancelled` appears nowhere in what it produced. Collected rather
+      # than matched one at a time, so nothing of this request's is left
+      # unread to satisfy the assertions below for the wrong reason.
+      Kernel.send(task_pid, :release)
+
+      events = collect_until_terminal(pid, ref)
+      assert {:done, %Result{}} = List.last(events)
+      refute :cancelled in events
+
+      # And the same ref once its request is over — a ref names the request
+      # running right now, so a `cancel/2` for one that has already ended is a
+      # no-op rather than a second terminal.
+      assert :ok = Session.cancel(pid, ref)
+
+      assert drain_anthropix(pid, ref) == []
+      refute_received {:anthropix, ^pid, _any_ref, :cancelled}
+    end
+
+    test "results that arrive while a cancelled round drains are discarded" do
+      # A wrong verdict from the dispatcher must not leak into the session's
+      # protocol. Everything asserted here is observable from outside: no
+      # `:tool_result`, no second round, no `{:done, _}`, one terminal and it
+      # is `:cancelled`, and — because `Machine.tools_done/2` never ran — the
+      # cancelled round is committed to no history.
+      test_pid = self()
+
+      plug = fn conn ->
+        opts = Plug.Parsers.init(parsers: [:json], json_decoder: Jason)
+        conn = Plug.Parsers.call(conn, opts)
+        turns = length(conn.body_params["messages"])
+        Kernel.send(test_pid, {:request, turns, conn.body_params["messages"]})
+
+        case turns do
+          # Round 1: the model calls the tool.
+          1 -> Mock.stream(conn, {:agent, :weather})
+          # The request after the cancelled one.
+          2 -> Mock.stream(conn, :messages)
+          # Only reachable if the cancelled round is answered after all: the
+          # tool round is committed and a second round goes out carrying it.
+          3 -> Mock.stream(conn, {:agent, :weather})
+        end
+      end
+
+      pid = Mock.client(plug) |> start_session(tools: [gated_tool(test_pid)])
+
+      {:ok, ref} = Session.send(pid, "What is the weather in London?")
+      assert_receive {:request, 1, _messages}, 500
+      assert_receive {:tool_gate, gate_pid}, 1_000
+
+      assert :ok = Session.cancel(pid, ref)
+
+      # The worker was running when the cancel landed, so the round drains
+      # rather than ends: its result is still to come, and that result is the
+      # one that must reach no one.
+      Kernel.send(gate_pid, :release)
+
+      assert [:started, {:round, 1}, {:tool_call, _id, "get_weather", _input}, :cancelled] =
+               collect_until_cancelled(pid, ref)
+
+      assert drain_anthropix(pid, ref) == []
+      refute_received {:request, 3, _messages}
+
+      # `Machine.tools_done/2` was not called, so the cancelled round is not
+      # part of what the next request builds on: the question and the new
+      # message, with no assistant turn between them.
+      assert {:ok, ref2} = Session.send(pid, "Never mind, what time is it?")
+      assert_receive {:request, 2, messages}, 500
+
+      assert messages == [
+               %{"role" => "user", "content" => "What is the weather in London?"},
+               %{"role" => "user", "content" => "Never mind, what time is it?"}
+             ]
+
+      assert_receive {:anthropix, ^pid, ^ref2, {:done, %Result{}}}, 2_000
+    end
+
+    test "send/3 is refused while a cancelled round drains, and accepted once it has" do
+      test_pid = self()
+
+      plug = fn conn ->
+        opts = Plug.Parsers.init(parsers: [:json], json_decoder: Jason)
+        conn = Plug.Parsers.call(conn, opts)
+
+        case length(conn.body_params["messages"]) do
+          1 -> Mock.stream(conn, {:agent, :weather})
+          2 -> Mock.stream(conn, :messages)
+        end
+      end
+
+      pid = Mock.client(plug) |> start_session(tools: [gated_tool(test_pid)])
+
+      {:ok, ref} = Session.send(pid, "What is the weather in London?")
+      assert_receive {:tool_gate, gate_pid}, 1_000
+
+      assert :ok = Session.cancel(pid, ref)
+
+      # The draining window is constructed rather than hoped for: the worker
+      # is still holding the gate, so the round cannot have drained yet and
+      # the session is still holding this request.
+      assert {:error, :busy} = Session.send(pid, "Something else.")
+
+      Kernel.send(gate_pid, :release)
+      assert_receive {:anthropix, ^pid, ^ref, :cancelled}, 2_000
+
+      # Free again the moment the drain finishes.
+      assert {:ok, ref2} = Session.send(pid, "Something else.")
+      assert_receive {:anthropix, ^pid, ^ref2, {:done, %Result{}}}, 2_000
+    end
+  end
+
   describe "signals" do
     # A tool that reports its own pid and then never returns, so a round can be
     # held open while the session is taken down under it. `timeout: 60_000`

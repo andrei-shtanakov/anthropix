@@ -22,9 +22,13 @@ defmodule Anthropix.Session do
       {:anthropix, session, ref, {:tool_result, tool_use_id, name, :ok | :error}}
       {:anthropix, session, ref, {:done, result}}
       {:anthropix, session, ref, {:error, error}}
+      {:anthropix, session, ref, :cancelled}
 
-  For every accepted ref, no event follows its `{:done, _}` or `{:error, _}` —
-  that much holds unconditionally, by construction: one place clears the ref
+  A request ends in exactly one of three ways — `{:done, result}`,
+  `{:error, error}`, or `:cancelled` for one that `cancel/2` ended early.
+
+  For every accepted ref, no event follows its terminal one — that much holds
+  unconditionally, by construction: one place clears the ref
   and emits the terminal event together. A request that crashes still gets
   one: the session traps exits, so a request Task that dies rather than
   returning `{:error, _}` — a malformed SSE frame reaching `Jason.decode!/1`
@@ -140,7 +144,9 @@ defmodule Anthropix.Session do
 
   The returned reference identifies this request in every event it produces.
   Returns `{:error, :busy}` if a request is already running — the session holds
-  one at a time and does not queue.
+  one at a time and does not queue. A cancelled request is still running until
+  its tools have drained, so `cancel/2` frees the session no faster than the
+  slowest tool already in flight.
 
   `message` is either a string, which becomes a user turn, or a list of content
   blocks for a turn that carries more than text.
@@ -160,6 +166,29 @@ defmodule Anthropix.Session do
           {:ok, reference()} | {:error, :busy}
   def send(session, message, opts \\ []) do
     GenServer.call(session, {:send, message, opts})
+  end
+
+  @doc """
+  Ends a request early and returns as soon as the session has taken that in.
+
+  The API request stops at once. Nothing further is started — no queued tool,
+  no next round — and no further intermediate event is emitted. Tools already
+  running are left to finish, or to reach their own timeout; their results are
+  collected and discarded, since the request they were for is over.
+
+  Returning does not mean the request has ended: the session is still holding
+  it while those tools drain, and `send/3` returns `{:error, :busy}` until
+  they have. When they have, the request's terminal event is `:cancelled`,
+  and the session is free.
+
+  Cancelling anything other than the request running right now — a ref that
+  has already ended, or one that was never this session's — returns `:ok` and
+  does nothing. A second `cancel/2` for the same ref is therefore a no-op, not
+  a second terminal event.
+  """
+  @spec cancel(GenServer.server(), reference()) :: :ok
+  def cancel(session, ref) when is_reference(ref) do
+    GenServer.call(session, {:cancel, ref})
   end
 
   @impl true
@@ -218,6 +247,18 @@ defmodule Anthropix.Session do
     {:reply, {:ok, ref}, advance(state)}
   end
 
+  # Repeating `ref` across the two arguments is a match constraint, not a
+  # rebind: only the request running right now can be cancelled. Every other
+  # ref — one whose request has ended, one from elsewhere — falls to the
+  # tolerant clause below, which is what makes a second `cancel/2` a no-op
+  # rather than a second terminal event.
+  def handle_call({:cancel, ref}, _from, %{ref: ref} = state) do
+    {_, state} = cancel_request(state)
+    {:reply, :ok, state}
+  end
+
+  def handle_call({:cancel, _ref}, _from, state), do: {:reply, :ok, state}
+
   # The stream's live deltas. Pinned on the ref so that a late event from a
   # finished request cannot be attributed to the current one.
   @impl true
@@ -267,11 +308,6 @@ defmodule Anthropix.Session do
   #   * the `:DOWN` monitor check is defensive only. `Dispatcher.handle/2`
   #     carries the same `is_map_key(monitors, _)` guard, so removing this one
   #     changes which of two no-ops runs and nothing else.
-  #
-  # `{:cancelled, _}` is deliberately unmatched below: it needs `mode:
-  # :draining`, which only `Dispatcher.cancel/1`, `drain/1`, and `shutdown/1`
-  # set, and B1 calls none of them. B2's `cancel/2` is what makes it
-  # reachable — add the branch there, not here.
   def handle_info({ref, _payload} = message, %{dispatcher: %Dispatcher{ref: ref}} = state) do
     route(state, message)
   end
@@ -332,10 +368,24 @@ defmodule Anthropix.Session do
   # whose result has already been processed.
   def handle_info(_message, state), do: {:noreply, state}
 
+  # `{:cancelled, _}` is the verdict of a dispatcher that has drained: every
+  # tool that was running when it was cancelled has now finished or reached
+  # its own timeout. The results it collected on the way are in the state it
+  # hands back and go no further — the request they were for is over, and this
+  # branch ends it rather than reporting them.
+  #
+  # The dispatcher it returns replaces the one held in the state before the
+  # terminal runs, and that is load-bearing rather than tidy. The copy held
+  # here still lists the worker whose outcome has just been folded in, and
+  # `__release__/1` would hand it to `Dispatcher.shutdown/1`, which waits for
+  # a `:DOWN` that the fold has already taken back out of the mailbox — a wait
+  # nothing can end. Measured: keeping the stale copy leaves both
+  # cancel-while-draining tests waiting for a `:cancelled` that never comes.
   defp route(state, message) do
     case Dispatcher.handle(state.dispatcher, message) do
       {:continue, dispatcher} -> {:noreply, %{state | dispatcher: dispatcher}}
       {:complete, results} -> tools_done(state, results)
+      {:cancelled, dispatcher} -> terminate_request(%{state | dispatcher: dispatcher}, :cancelled)
     end
   end
 
@@ -459,6 +509,32 @@ defmodule Anthropix.Session do
     end)
   end
 
+  # Cancellation splits on whether a tool round is in flight, and that split is
+  # the whole of it.
+  #
+  # With no dispatcher, the request is over the moment it is asked for: the
+  # request Task is the only thing it has running, and `terminate_request/2`
+  # releases that — `Task.shutdown/2`, brutally — before emitting.
+  #
+  # With one, the tools already running are left alone to finish or to reach
+  # their own timeout, so this is `Dispatcher.cancel/1` and not
+  # `shutdown/1`; the queue behind them is dropped, and their results are
+  # collected and never reported. `route/2` ends the request when the drain
+  # is done. Nothing is done about the request Task on this branch because
+  # there is none: `stream_task` is always nil while a dispatcher is live,
+  # the result clause having nilled it before the round could start.
+  defp cancel_request(%{dispatcher: nil} = state), do: terminate_request(state, :cancelled)
+
+  defp cancel_request(state) do
+    case Dispatcher.cancel(state.dispatcher) do
+      {:continue, dispatcher} ->
+        {:noreply, %{state | dispatcher: dispatcher}}
+
+      {:cancelled, dispatcher} ->
+        terminate_request(%{state | dispatcher: dispatcher}, :cancelled)
+    end
+  end
+
   # One place decides that a request is over, so "exactly one terminal event"
   # is a property of the code rather than a rule every branch has to remember.
   #
@@ -466,10 +542,12 @@ defmodule Anthropix.Session do
   # the machine left behind here is rebuilt from the committed history, not
   # the finished one. On `{:done, result}` that history is `result.messages`
   # — the committed rounds plus the model's final answer. On `{:error, error}`
-  # it is `Machine.history(state.machine)`, which by construction holds
-  # completed rounds only: a round in flight is never folded into
-  # `state.messages`, so history always ends on a user turn, never on an
-  # assistant turn left waiting for a response that never came.
+  # and on `:cancelled` alike it is `Machine.history(state.machine)`, which by
+  # construction holds completed rounds only: a round in flight is never
+  # folded into `state.messages`, so history always ends on a user turn, never
+  # on an assistant turn left waiting for a response that never came. The two
+  # share that history for the same reason — an interrupted round is an
+  # interrupted round, however it was interrupted.
   #
   # And it is the one place a request's resources are released: `__release__/1`
   # runs first, which is why the struct update below no longer clears
@@ -482,6 +560,7 @@ defmodule Anthropix.Session do
       case outcome do
         {:done, %Result{} = result} -> {{:done, result}, result.messages}
         {:error, %Error{} = error} -> {{:error, error}, Machine.history(state.machine)}
+        :cancelled -> {:cancelled, Machine.history(state.machine)}
       end
 
     emit(state, payload)
