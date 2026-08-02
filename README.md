@@ -11,6 +11,8 @@ Anthropix is an open-source Elixir client for the Anthropic API, providing a sim
 - ✅ API client fully implementing the [Anthropic API](https://docs.anthropic.com/claude/reference/getting-started-with-the-api)
 - 🧰 Tool use (function calling)
   - Automated agent loop for tool-calling conversations
+- 💬 Live agentic sessions
+  - Events as they happen, graceful cancellation, request deadlines
 - 🧠 Extended thinking
 - ⚡ Prompt caching
 - 📦 Message batching
@@ -20,15 +22,20 @@ Anthropix is an open-source Elixir client for the Anthropic API, providing a sim
 
 ## Installation
 
-The package can be installed by adding `anthropix` to your list of dependencies in `mix.exs`.
+Add `anthropix` to your list of dependencies in `mix.exs`.
 
 ```elixir
 def deps do
   [
-    {:anthropix, "~> 0.6"}
+    {:anthropix, git: "https://github.com/andrei-shtanakov/anthropix.git", branch: "main"}
   ]
 end
 ```
+
+> [!IMPORTANT]
+> `Anthropix.Agent` and `Anthropix.Session` are additions in this fork and are **not** in the
+> `anthropix` package published on Hex. Depending on `{:anthropix, "~> 0.6"}` gives you the
+> upstream client without them.
 
 ## Quickstart
 
@@ -132,6 +139,80 @@ Tools in one response run concurrently, each in its own process. The process dic
 A tool that raises, throws, exits, times out or returns something other than `{:ok, result}` / `{:error, reason}` is reported back to the model as a failed tool result, and the loop carries on. Errors from the API itself are not disguised as tool failures — they come back to you.
 
 The loop gives up after `max_iterations` calls to the API, and returns an `Anthropix.Agent.Error` carrying the conversation and usage accumulated so far.
+
+## Live sessions
+
+`Anthropix.Agent.chat/3` blocks until the whole conversation finishes. `Anthropix.Session` runs the same conversation in its own process and reports it as it happens — text as the model writes it, a line per tool call and result — and lets you cancel a request or give it a deadline.
+
+Reach for it when there is a person at the other end watching a screen. Reach for `Agent` when the caller can simply wait.
+
+See `Anthropix.Session.start_link/2`, `send/3` and `cancel/2`.
+
+```elixir
+{:ok, session} =
+  Anthropix.Session.start_link(client,
+    subscriber: self(),
+    tools: [weather],
+    max_iterations: 10,
+    model: "claude-sonnet-4-20250514",
+    max_tokens: 1024
+  )
+
+monitor = Process.monitor(session)
+{:ok, ref} = Anthropix.Session.send(session, "What is the weather in London?", timeout: 30_000)
+```
+
+Every event arrives wrapped with the session and the ref that identifies the request:
+
+```elixir
+defp await(session, ref, monitor) do
+  receive do
+    {:anthropix, ^session, ^ref, {:text_delta, text}} ->
+      IO.write(text)
+      await(session, ref, monitor)
+
+    {:anthropix, ^session, ^ref, {:tool_call, _id, name, _input}} ->
+      IO.puts("calling " <> name)
+      await(session, ref, monitor)
+
+    {:anthropix, ^session, ^ref, {:done, result}} ->
+      {:ok, Anthropix.Agent.Result.text(result)}
+
+    {:anthropix, ^session, ^ref, {:error, error}} ->
+      {:error, error}
+
+    {:anthropix, ^session, ^ref, :cancelled} ->
+      {:error, :cancelled}
+
+    {:anthropix, ^session, ^ref, _event} ->
+      await(session, ref, monitor)
+
+    # The session stopped with this request still in flight. No terminal event
+    # is coming for `ref`, so the loop has to end on this instead.
+    {:DOWN, ^monitor, :process, ^session, reason} ->
+      {:error, {:session_down, reason}}
+  end
+end
+```
+
+A request ends in exactly one of `{:done, result}`, `{:error, error}` or `:cancelled`, and nothing follows it — **for as long as the session lives**. A request still in flight when the session itself stops ends in none of the three: the session releases its resources and emits nothing. A subscriber that is also the owner never notices, because it is dying too; one that is not must monitor the session, which is what the `:DOWN` clause above is for.
+
+Four things worth knowing before you build on it:
+
+- **A session holds one request at a time.** A second `send/3` before the terminal returns `{:error, :busy}` rather than queueing.
+- **`cancel/2` is graceful.** The API request stops at once and no further tools or rounds start, but tools already running are left to finish or hit their own timeouts. `:cancelled` arrives when they have, not when you call it.
+- **`:timeout` is not a bound on time-to-terminal.** On expiry no new work starts, so the terminal can arrive later than the deadline by as much as the longest running tool has left. Wrap it yourself if you need a hard limit.
+- **`{:tool_result, _, _, :ok | :error}` carries no payload.** That is noise reduction, not a security boundary — `{:done, result}` carries the whole conversation, tool results included.
+
+## Which one to use
+
+| You want | Use |
+| --- | --- |
+| One call, the whole answer | `Anthropix.chat/2` |
+| Text as it is generated, no tools | `Anthropix.chat/2` with `stream: true` |
+| Tools, and the caller can wait | `Anthropix.Agent.chat/3` |
+| Tools plus live output, cancellation or a deadline | `Anthropix.Session` |
+| Many independent requests at once | `Anthropix.Batch` |
 
 ## License
 
