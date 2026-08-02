@@ -117,7 +117,9 @@ defmodule Anthropix.Session do
     :ref,
     :machine,
     :stream_task,
-    :dispatcher
+    :dispatcher,
+    :deadline,
+    :drain_outcome
   ]
 
   @typedoc "A running session"
@@ -158,14 +160,40 @@ defmodule Anthropix.Session do
   turns in a row. History never ends on an assistant turn left waiting for
   a response.
 
-  `opts` is reserved and currently ignored — `:timeout` is the option the
-  design reserves it for, arriving in a later version. Any keyword list,
-  including unrecognised keys, is silently accepted and has no effect today.
+  `opts` carries `:timeout` — `:infinity` or a positive number of milliseconds,
+  defaulting to `:infinity`. Unrecognised keys are accepted and ignored.
+
+  A deadline means *stop starting new work*; it is deliberately not a bound on
+  how long the request takes to end. When it passes, the API request stops at
+  once, no queued tool and no further round is started, and the request's
+  terminal event is `{:error, %Anthropix.Agent.Error{reason: :timeout}}`. Tools
+  already running are left alone to finish or to reach their own timeout,
+  exactly as `cancel/2` leaves them, and their results are discarded. So the
+  terminal event can arrive later than the deadline — by as much as the longest
+  tool already in flight has left — and the session stays busy until it does.
+
+  Raises `ArgumentError` for a `:timeout` that is neither `:infinity` nor a
+  positive integer. The check runs in the calling process, so a bad option
+  fails the caller and leaves the session untouched.
   """
   @spec send(GenServer.server(), String.t() | [map()], keyword()) ::
           {:ok, reference()} | {:error, :busy}
   def send(session, message, opts \\ []) do
-    GenServer.call(session, {:send, message, opts})
+    GenServer.call(session, {:send, message, timeout!(opts)})
+  end
+
+  defp timeout!(opts) do
+    case Keyword.get(opts, :timeout, :infinity) do
+      :infinity ->
+        :infinity
+
+      timeout when is_integer(timeout) and timeout > 0 ->
+        timeout
+
+      other ->
+        raise ArgumentError,
+              ":timeout must be :infinity or a positive integer, got: #{inspect(other)}"
+    end
   end
 
   @doc """
@@ -230,16 +258,18 @@ defmodule Anthropix.Session do
        ref: nil,
        machine: nil,
        stream_task: nil,
-       dispatcher: nil
+       dispatcher: nil,
+       deadline: nil,
+       drain_outcome: nil
      }}
   end
 
   @impl true
-  def handle_call({:send, _message, _opts}, _from, %{ref: ref} = state) when not is_nil(ref) do
+  def handle_call({:send, _message, _timeout}, _from, %{ref: ref} = state) when not is_nil(ref) do
     {:reply, {:error, :busy}, state}
   end
 
-  def handle_call({:send, message, _opts}, _from, state) do
+  def handle_call({:send, message, timeout}, _from, state) do
     ref = make_ref()
     history = (state.machine && Machine.history(state.machine)) || []
     history = history ++ [user_turn(message)]
@@ -248,7 +278,12 @@ defmodule Anthropix.Session do
       state.params
       |> Keyword.put(:tools, Enum.map(state.tools, &Tool.to_api/1))
 
-    state = %{state | ref: ref, machine: Machine.init(history, params, state.machine_opts)}
+    state = %{
+      state
+      | ref: ref,
+        machine: Machine.init(history, params, state.machine_opts),
+        deadline: arm_deadline(ref, timeout)
+    }
 
     emit(state, :started)
     {:reply, {:ok, ref}, advance(state)}
@@ -317,13 +352,16 @@ defmodule Anthropix.Session do
   # The two halves of the scope are not equally strong, and saying so keeps a
   # future reader from over-trusting either:
   #
-  #   * the `ref` constraint becomes load-bearing as soon as a two-tuple with
-  #     an effect can arrive mid tool round. A wider clause would hand it to
-  #     the dispatcher, which answers `{:continue, state}`, and the message
-  #     would vanish silently.
+  #   * the `ref` constraint is load-bearing. `{:deadline, _}` is a two-tuple
+  #     that arrives while a dispatcher is live and has an effect, so a clause
+  #     that did not pin this dispatcher's ref would take it first and hand it
+  #     to `Dispatcher.handle/2`, which answers `{:continue, state}` — and the
+  #     deadline would vanish silently. Pinned by "a deadline that passes mid
+  #     tool round drains rather than terminating at once" in session_test.exs.
   #   * the `:DOWN` monitor check is defensive only. `Dispatcher.handle/2`
   #     carries the same `is_map_key(monitors, _)` guard, so removing this one
-  #     changes which of two no-ops runs and nothing else.
+  #     changes which of two no-ops runs and nothing else. The deadline gates
+  #     the `ref` constraint above and nothing else — no test gates this guard.
   def handle_info({ref, _payload} = message, %{dispatcher: %Dispatcher{ref: ref}} = state) do
     route(state, message)
   end
@@ -334,6 +372,25 @@ defmodule Anthropix.Session do
       )
       when is_map_key(monitors, monitor_ref) do
     route(state, message)
+  end
+
+  # The deadline of the request running right now. It reaches this clause only
+  # because the dispatcher's clause above pins that dispatcher's own ref:
+  # `{:deadline, _}` is a two-tuple, so a wider clause up there takes it first
+  # and hands it to a dispatcher that swallows it.
+  #
+  # Matched on `deadline` rather than on `ref`, because `deadline` is the whole
+  # of what says one is live. A timer that has already fired cannot be unfired,
+  # so `terminate_request/2` cannot rely on cancelling one; what it does is
+  # clear this field, and a message that was already in the mailbox by then
+  # finds nothing to match and falls to the catch-all below. Adding a second
+  # guard on `ref` would change nothing while the field is cleared and would
+  # hide it if that clearing were ever dropped.
+  #
+  # Cleared here for the same reason: this timer has fired and there is nothing
+  # left to cancel, and the request can stay live for a whole drain afterwards.
+  def handle_info({:deadline, ref}, %{deadline: {ref, _timer}} = state) do
+    expire_request(%{state | deadline: nil})
   end
 
   # The request Task exited without ever sending a result. `stream_task` still
@@ -390,6 +447,14 @@ defmodule Anthropix.Session do
   # hands back and go no further — the request they were for is over, and this
   # branch ends it rather than reporting them.
   #
+  # What it was over *for* is not something the verdict says, and two things
+  # start a drain and then go on driving it — `cancel/2`, which ends the
+  # request `:cancelled`, and the deadline, which ends it with a `:timeout`
+  # error. So the outcome is decided where the drain starts and carried in
+  # `drain_outcome` until it finishes, which is why this branch cannot assume
+  # one. (`Dispatcher.shutdown/1` drains too, but nothing is driven after it:
+  # the session is on its way out.)
+  #
   # The dispatcher it returns replaces the one held in the state before the
   # terminal runs, and that is load-bearing rather than tidy. The copy held
   # here still lists the worker whose outcome has just been folded in, and
@@ -399,9 +464,14 @@ defmodule Anthropix.Session do
   # cancel-while-draining tests waiting for a `:cancelled` that never comes.
   defp route(state, message) do
     case Dispatcher.handle(state.dispatcher, message) do
-      {:continue, dispatcher} -> {:noreply, %{state | dispatcher: dispatcher}}
-      {:complete, results} -> tools_done(state, results)
-      {:cancelled, dispatcher} -> terminate_request(%{state | dispatcher: dispatcher}, :cancelled)
+      {:continue, dispatcher} ->
+        {:noreply, %{state | dispatcher: dispatcher}}
+
+      {:complete, results} ->
+        tools_done(state, results)
+
+      {:cancelled, dispatcher} ->
+        terminate_request(%{state | dispatcher: dispatcher}, state.drain_outcome)
     end
   end
 
@@ -544,7 +614,7 @@ defmodule Anthropix.Session do
   defp cancel_request(state) do
     case Dispatcher.cancel(state.dispatcher) do
       {:continue, dispatcher} ->
-        {:noreply, %{state | dispatcher: dispatcher}}
+        {:noreply, draining(state, dispatcher, :cancelled)}
 
       # Contract coverage, not a path this session can take. Cancelling
       # answers `{:cancelled, _}` only for a batch with nothing active, and a
@@ -559,6 +629,53 @@ defmodule Anthropix.Session do
       {:cancelled, dispatcher} ->
         terminate_request(%{state | dispatcher: dispatcher}, :cancelled)
     end
+  end
+
+  # The deadline stops the request starting anything further. It does not stop
+  # what is already running, which is the whole difference between it and a
+  # bound on how long the request takes to end.
+  #
+  # With no tool round in flight there is nothing to drain — the request Task is
+  # all the request has running, and `terminate_request/2` shuts that down — so
+  # the request ends here. With one, the tools already running are left to
+  # finish or to reach their own timeout, and `route/2` ends the request when
+  # the drain is done, which can be later than the deadline by as much as the
+  # longest of them has left.
+  #
+  # `Dispatcher.drain/1` rather than `cancel/1`, and the difference is the
+  # queue: drain keeps it. The tools the deadline cut off before they started
+  # are a record of what it cost, and this is the caller that would decide to
+  # surface it. It decides not to: `Agent.Error` has no field for skipped tool
+  # uses, and adding one would change the shape the synchronous path returns
+  # too. So the queue is left unread — kept rather than dropped, so that a
+  # later decision to report it has something to read.
+  defp expire_request(%{dispatcher: nil} = state) do
+    terminate_request(state, Machine.request_failed(state.machine, :timeout))
+  end
+
+  defp expire_request(state) do
+    outcome = Machine.request_failed(state.machine, :timeout)
+
+    case Dispatcher.drain(state.dispatcher) do
+      {:continue, dispatcher} ->
+        {:noreply, draining(state, dispatcher, outcome)}
+
+      # Contract coverage, not a path this session can take, for exactly the
+      # reason spelled out against the same clause in `cancel_request/1`: a
+      # dispatcher stored here always has something active.
+      {:cancelled, dispatcher} ->
+        terminate_request(%{state | dispatcher: dispatcher}, outcome)
+    end
+  end
+
+  # The outcome of a drain is decided where the drain starts, because the
+  # dispatcher's verdict only ever says that one is over. A drain already under
+  # way keeps the outcome it began with. What a `cancel/2` landing inside a
+  # deadline's drain still does is drop the queue the deadline kept, which
+  # nothing reads; the tools already running are not cancellation's to
+  # interrupt either, so it changes nothing else, and renames nothing.
+  defp draining(state, dispatcher, outcome) do
+    %{state | dispatcher: dispatcher, drain_outcome: state.drain_outcome || outcome}
   end
 
   # One place decides that a request is over, so "exactly one terminal event"
@@ -578,9 +695,10 @@ defmodule Anthropix.Session do
   # And it is the one place a request's resources are released: `__release__/1`
   # runs first, which is why the struct update below no longer clears
   # `stream_task` and `dispatcher` itself — they are already nil by the time
-  # it runs.
+  # it runs. The deadline is disarmed alongside them, by the same argument: a
+  # request that is over has no deadline, whichever of the terminals ended it.
   defp terminate_request(state, outcome) do
-    state = __release__(state)
+    state = state |> cancel_deadline() |> __release__()
 
     {payload, history} =
       case outcome do
@@ -595,8 +713,36 @@ defmodule Anthropix.Session do
      %{
        state
        | ref: nil,
+         drain_outcome: nil,
          machine: Machine.init(history, state.machine.params, state.machine_opts)
      }}
+  end
+
+  # Armed inside the call that accepts the request, before `advance/1` runs, so
+  # a request that fails in that same call — `Machine.next_request/1` refusing
+  # it, or `Anthropix.chat/2` failing to start — disarms it on the way out like
+  # any other terminal.
+  #
+  # The request's own ref is the token, so a deadline can only ever answer for
+  # the request that armed it. The timer ref rides along because it is the only
+  # thing that can cancel the timer, and the pair together is what says a
+  # deadline is live.
+  defp arm_deadline(_ref, :infinity), do: nil
+
+  defp arm_deadline(ref, timeout) do
+    {ref, Process.send_after(self(), {:deadline, ref}, timeout)}
+  end
+
+  # Cancelling the timer is only half of it, and the smaller half: a timer that
+  # has already fired cannot be unfired, and its message may be in the mailbox
+  # already. Clearing the field is what settles that race, since the deadline
+  # clause in `handle_info/2` matches on it — so the two happen together, and a
+  # late `{:deadline, _}` falls through to the catch-all with nothing to do.
+  defp cancel_deadline(%{deadline: nil} = state), do: state
+
+  defp cancel_deadline(%{deadline: {_ref, timer}} = state) do
+    Process.cancel_timer(timer)
+    %{state | deadline: nil}
   end
 
   defp emit(%{subscriber: subscriber, ref: ref}, payload) do

@@ -99,18 +99,14 @@ defmodule Anthropix.SessionTest do
       assert_receive {:anthropix, ^pid, ^ref, {:done, %Result{}}}, 1_000
     end
 
-    test "opts are accepted and currently ignored, including an unrecognised key" do
-      # `:timeout` is the option the design reserves `opts` for, and B2 is
-      # what makes it live. Pinned here at a value (1ms) far shorter than the
-      # mock stream takes to run, plus a key the schema has never heard of,
-      # so this fails loudly the day either one stops being a no-op.
+    test "an unrecognised opts key is accepted and ignored" do
+      # `:timeout` is the only key `send/3` reads. A key it has never heard of
+      # is silently accepted and changes nothing, and this fails loudly the day
+      # that stops being true.
       pid = session(:messages)
 
       assert {:ok, ref} =
-               Session.send(pid, "Write a haiku about the sky.",
-                 timeout: 1,
-                 nonsense: :whatever
-               )
+               Session.send(pid, "Write a haiku about the sky.", nonsense: :whatever)
 
       assert_receive {:anthropix, ^pid, ^ref, {:done, %Result{}}}, 1_000
     end
@@ -867,6 +863,162 @@ defmodule Anthropix.SessionTest do
       # Free again the moment the drain finishes.
       assert {:ok, ref2} = Session.send(pid, "Something else.")
       assert_receive {:anthropix, ^pid, ^ref2, {:done, %Result{}}}, 2_000
+    end
+  end
+
+  describe "deadlines" do
+    test "a deadline that passes during the stream round ends the request" do
+      # The stream phase has nothing to drain — no tool is running — so the
+      # terminal follows the deadline at once. The one real timer in this
+      # block: the ordering that matters is structural rather than timed,
+      # because the plug holds the gate until a `:release` this test never
+      # sends, so the request cannot finish before the deadline however the
+      # scheduler runs it. What the 200ms is a margin on is only that the
+      # request has *started* — one mock plug invocation — and the gate holds
+      # for 2s behind it, so the margin cannot swallow the deadline instead.
+      test_pid = self()
+      pid = Mock.client(gated_stream(test_pid)) |> start_session([])
+
+      {:ok, ref} = Session.send(pid, "Write a haiku about the sky.", timeout: 200)
+      assert_receive {:request_started, task_pid}, 500
+      task_down = Process.monitor(task_pid)
+
+      # Collected rather than matched one at a time, so nothing of this
+      # request's is left unread to satisfy the drain below for the wrong
+      # reason.
+      assert [:started, {:round, 1}, {:error, %Anthropix.Agent.Error{reason: :timeout}}] =
+               collect_until_terminal(pid, ref)
+
+      # `Task.shutdown/2` inside `__release__/1` is the only thing that ends
+      # this task: it is linked to a session that stays up, and the plug it is
+      # running still holds the gate.
+      assert_receive {:DOWN, ^task_down, :process, ^task_pid, _reason}, 1_000
+
+      assert drain_anthropix(pid, ref) == []
+
+      # The session survives its own deadline and takes the next request.
+      assert Process.alive?(pid)
+      assert {:ok, _ref2} = Session.send(pid, "Try again.")
+    end
+
+    test "a deadline that passes mid tool round drains rather than terminating at once" do
+      # The deadline means "stop starting new work", not "be finished by now":
+      # the tool already running is left to finish, no further round starts,
+      # and the terminal follows when the drain is done. Which is why the
+      # terminal can arrive later than the deadline.
+      test_pid = self()
+
+      plug = fn conn ->
+        opts = Plug.Parsers.init(parsers: [:json], json_decoder: Jason)
+        conn = Plug.Parsers.call(conn, opts)
+        turns = length(conn.body_params["messages"])
+        Kernel.send(test_pid, {:request, turns, conn.body_params["messages"]})
+
+        case turns do
+          # Round 1: the model calls the tool.
+          1 -> Mock.stream(conn, {:agent, :weather})
+          # Only reachable if the drained round is answered after all: the tool
+          # round is committed and a second round goes out carrying it.
+          3 -> Mock.stream(conn, {:agent, :weather})
+        end
+      end
+
+      pid = Mock.client(plug) |> start_session(tools: [gated_tool(test_pid)])
+
+      {:ok, ref} = Session.send(pid, "What is the weather in London?", timeout: 60_000)
+      assert_receive {:request, 1, _messages}, 500
+      assert_receive {:tool_gate, gate_pid}, 1_000
+
+      # Driven by hand, in the shape the timer itself sends — the request's own
+      # ref is the token, which this reads rather than assumes — because a
+      # deadline short enough to fire on its own would land wherever the
+      # scheduler put it, and this has to land while a dispatcher is live.
+      assert {^ref, _timer} = :sys.get_state(pid).deadline
+      Kernel.send(pid, {:deadline, ref})
+
+      # The worker was running when the deadline passed, so the round drains
+      # rather than ends: its result is still to come, and that result must
+      # reach no one.
+      Kernel.send(gate_pid, :release)
+
+      assert [
+               :started,
+               {:round, 1},
+               {:tool_call, _id, "get_weather", _input},
+               {:error, %Anthropix.Agent.Error{reason: :timeout}}
+             ] = collect_until_terminal(pid, ref)
+
+      assert drain_anthropix(pid, ref) == []
+      refute_received {:request, 3, _messages}
+    end
+
+    test "a request with no :timeout arms no deadline and is unaffected" do
+      test_pid = self()
+      pid = Mock.client(gated_stream(test_pid)) |> start_session([])
+
+      {:ok, ref} = Session.send(pid, "Write a haiku about the sky.")
+      assert_receive {:request_started, task_pid}, 500
+
+      # Nothing armed, so nothing can expire: the request stays open for as
+      # long as the gate holds it, and no timer has any say in that.
+      assert :sys.get_state(pid).deadline == nil
+
+      Kernel.send(task_pid, :release)
+      assert_receive {:anthropix, ^pid, ^ref, {:done, %Result{}}}, 1_000
+
+      # And `:infinity` said outright is the same request as one that said
+      # nothing at all.
+      {:ok, ref2} = Session.send(pid, "And again.", timeout: :infinity)
+      assert_receive {:request_started, second_task_pid}, 500
+      assert :sys.get_state(pid).deadline == nil
+
+      Kernel.send(second_task_pid, :release)
+      assert_receive {:anthropix, ^pid, ^ref2, {:done, %Result{}}}, 1_000
+    end
+
+    test "a deadline that fires after the terminal event produces no second terminal" do
+      # A timer that has already fired cannot be unfired, so the terminal path
+      # cannot rest on cancelling one. What settles the race is that it clears
+      # the field the deadline clause matches on, and this is the test of that:
+      # the message is delivered by hand, in the shape the timer sends it,
+      # after the request is over.
+      test_pid = self()
+      pid = Mock.client(gated_stream(test_pid)) |> start_session([])
+
+      {:ok, ref} = Session.send(pid, "Write a haiku about the sky.", timeout: 60_000)
+      assert_receive {:request_started, task_pid}, 500
+      assert {^ref, _timer} = :sys.get_state(pid).deadline
+
+      Kernel.send(task_pid, :release)
+
+      # Collected rather than matched one at a time: the refute below matches on
+      # any ref, deliberately, so nothing from this request may be left unread
+      # to satisfy it for the wrong reason.
+      events = collect_until_terminal(pid, ref)
+      assert {:done, %Result{}} = List.last(events)
+
+      Kernel.send(pid, {:deadline, ref})
+
+      # A round-trip through the session: the message above has been handled by
+      # the time this returns.
+      assert :sys.get_state(pid).ref == nil
+
+      # Any ref, not just this one — a spurious second terminal would be
+      # emitted after `ref` was cleared, and so would carry `nil`.
+      refute_received {:anthropix, ^pid, _any_ref, _payload}
+      assert Process.alive?(pid)
+    end
+
+    test "a :timeout that is neither :infinity nor a positive integer is refused" do
+      # Validated in the caller, so a bad option fails the caller alone: the
+      # session neither sees it nor dies of it.
+      pid = session(:messages)
+
+      assert_raise ArgumentError, fn -> Session.send(pid, "Hello.", timeout: 0) end
+      assert_raise ArgumentError, fn -> Session.send(pid, "Hello.", timeout: :soon) end
+
+      assert {:ok, ref} = Session.send(pid, "Hello.")
+      assert_receive {:anthropix, ^pid, ^ref, {:done, %Result{}}}, 1_000
     end
   end
 
