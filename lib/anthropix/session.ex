@@ -25,10 +25,19 @@ defmodule Anthropix.Session do
       {:anthropix, session, ref, {:error, error}}
       {:anthropix, session, ref, :cancelled}
 
-  A request ends in exactly one of three ways — `{:done, result}`,
-  `{:error, error}`, or `:cancelled` for one that `cancel/2` ended early. A
-  subscriber has to handle all three: a loop that waits only for
-  `{:done, _}` hangs on the other two.
+  For as long as the session lives, a request ends in exactly one of three
+  ways — `{:done, result}`, `{:error, error}`, or `:cancelled` for one that
+  `cancel/2` ended early. A subscriber has to handle all three: a loop that
+  waits only for `{:done, _}` hangs on the other two.
+
+  "For as long as the session lives" is a real qualification, not a formality.
+  A request in flight when the *session* stops — `GenServer.stop/1`, an owner
+  exit, a supervisor `:shutdown`, a `:kill` — ends in **none** of the three:
+  the session releases the request's resources on its way out and emits
+  nothing, so that ref is never answered. A subscriber that is also the owner
+  never notices, because it is dying too. One that is not the owner must
+  `Process.monitor/1` the session and treat its `:DOWN` as a fourth way for a
+  request to end — see the example below.
 
   For every accepted ref, no event follows its terminal one — that much holds
   unconditionally, by construction: one place clears the ref and emits the
@@ -118,22 +127,29 @@ defmodule Anthropix.Session do
           max_tokens: 1024
         )
 
+      monitor = Process.monitor(session)
       {:ok, ref} = Anthropix.Session.send(session, "What is the weather in London?")
 
-      await(session, ref)
+      outcome = await(session, ref, monitor)
+      Process.demonitor(monitor, [:flush])
+      outcome
 
-  The loop pins the ref, and answers every terminal rather than only the one
-  it hopes for. In a module of your own:
+  The loop pins the ref and answers every terminal, rather than only the one
+  it hopes for. It also watches the session itself, because a request in
+  flight when the session stops gets no terminal event at all. Here the
+  subscriber is the owner, so that `:DOWN` costs a line and buys little — but
+  it is the whole of what stands between a `:subscriber` that is *not* the
+  owner and a loop that waits forever. In a module of your own:
 
-      defp await(session, ref) do
+      defp await(session, ref, monitor) do
         receive do
           {:anthropix, ^session, ^ref, {:text_delta, text}} ->
             IO.write(text)
-            await(session, ref)
+            await(session, ref, monitor)
 
           {:anthropix, ^session, ^ref, {:tool_call, _id, name, _input}} ->
             IO.puts("calling " <> name)
-            await(session, ref)
+            await(session, ref, monitor)
 
           {:anthropix, ^session, ^ref, {:done, result}} ->
             {:ok, Anthropix.Agent.Result.text(result)}
@@ -145,7 +161,12 @@ defmodule Anthropix.Session do
             {:error, :cancelled}
 
           {:anthropix, ^session, ^ref, _event} ->
-            await(session, ref)
+            await(session, ref, monitor)
+
+          # The session stopped with this request still in flight. No terminal
+          # event is coming for `ref`, so the loop has to end on this instead.
+          {:DOWN, ^monitor, :process, ^session, reason} ->
+            {:error, {:session_down, reason}}
         end
       end
   """
@@ -536,9 +557,14 @@ defmodule Anthropix.Session do
   # A `:normal` exit from anything else. Overwhelmingly this is that same
   # request Task's exit arriving just behind its result — the clause above no
   # longer matches it, because processing the result nilled `stream_task` —
-  # and it is pure bookkeeping. The catch-all would do the same nothing; this
-  # clause names the common case rather than leaving a reader to infer it, and
-  # keeps the clause below meaning only what it says.
+  # and it is pure bookkeeping.
+  #
+  # Load-bearing all the same, and not for the state it keeps: what sits below
+  # is the `Logger.warning` clause, not the catch-all, and it matches any
+  # reason. Every successful request ends with a `{:EXIT, _, :normal}` from its
+  # own Task, so deleting this clause would have every request in every
+  # application using this library log "saw an unexpected linked process exit".
+  # This clause is what keeps that diagnostic meaning what it says.
   def handle_info({:EXIT, _pid, :normal}, state), do: {:noreply, state}
 
   # Anything else linked to this session dying badly is an internal defect:

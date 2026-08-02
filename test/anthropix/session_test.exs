@@ -126,13 +126,12 @@ defmodule Anthropix.SessionTest do
     end
 
     test "a second request carries the first request's committed history, including its outcome" do
-      # Supersedes the Task 3 pin ("a second request carries the first
-      # request's input, not its outcome"): `terminate_request/2` now rebuilds
-      # the machine from the committed history at the terminal point —
-      # `result.messages` on `{:done, _}` — so the model's final answer to
-      # the first request is part of what the second request sends, and the
-      # two user turns no longer end up back to back with no assistant turn
-      # between them.
+      # Supersedes "a second request carries the first request's input, not
+      # its outcome": `terminate_request/2` now rebuilds the machine from the
+      # committed history at the terminal point — `result.messages` on
+      # `{:done, _}` — so the model's final answer to the first request is
+      # part of what the second request sends, and the two user turns no
+      # longer end up back to back with no assistant turn between them.
       test_pid = self()
 
       plug = fn conn ->
@@ -692,9 +691,8 @@ defmodule Anthropix.SessionTest do
   describe "terminal release" do
     test "a request that fails mid tool round releases its workers" do
       # terminate_request/2 used to nil `dispatcher` without releasing it. In
-      # B1 no terminal could follow a live round, so nothing leaked. B2's
-      # deadline and cancel/2 will both be able to, and this is the shape
-      # they will use.
+      # B1 no terminal could follow a live round, so nothing leaked. The
+      # deadline and cancel/2 both can, and this is the shape they use.
       client = Mock.client(&Mock.stream(&1, {:agent, :weather}))
       test_pid = self()
 
@@ -721,15 +719,17 @@ defmodule Anthropix.SessionTest do
       # `stream_task` is always `nil` whenever that's true — the result
       # clause nils it before a tool round ever starts. The session cannot
       # reach "live stream_task alongside a live dispatcher" through its own
-      # API; this is a jig for the release path, not a scenario it supports.
-      # cancel/2 will make this state reachable for real, through cancelling
-      # a live SSE round mid tool round.
+      # API, and nothing makes it reachable: a request is in one or the other,
+      # never both. This is a jig for the release path, not a scenario the
+      # session supports.
       #
       # The injected `stream_task` is consumed and nilled by `session.ex`'s
       # result clause before `terminate_request/2` ever runs, so
       # `__release__/1` never calls `Task.shutdown/2` on it here — this test
       # covers the `Dispatcher.shutdown` half of release only, not the
-      # `Task.shutdown` half.
+      # `Task.shutdown` half. What reaches that other half for real is
+      # cancel/2 on a request whose SSE round is still live: `dispatcher` is
+      # nil there, `stream_task` is not, and `__release__/1` shuts it down.
       state =
         :sys.replace_state(pid, fn state ->
           %{state | stream_task: Task.async(fn -> Process.sleep(30_000) end)}
