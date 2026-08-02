@@ -477,8 +477,18 @@ defmodule Anthropix.SessionTest do
       end
     end
 
+    # All three terminals, so that "no terminal came before this one" means all
+    # three wherever this is used — including in the `{:done, _}` and
+    # `{:error, _}` tests below, which now also refute a stray `:cancelled`
+    # ahead of their own terminal.
+    #
+    # `collect_until_terminal/3` above deliberately does not stop at
+    # `:cancelled`, and is left alone: "a drained request's outcome does not
+    # carry into the next request" rests on it running past one. Collecting up
+    # to a `:cancelled` is `collect_until_cancelled/3`, in the "cancel/2" block.
     defp terminal?({:done, _}), do: true
     defp terminal?({:error, _}), do: true
+    defp terminal?(:cancelled), do: true
     defp terminal?(_), do: false
 
     test "nothing follows {:done, _} for a full tool conversation" do
@@ -521,6 +531,64 @@ defmodule Anthropix.SessionTest do
       refute Enum.any?(Enum.drop(events, -1), &terminal?/1)
 
       assert drain_anthropix(pid, ref) == []
+    end
+
+    test "each of one session's three requests ends in exactly one terminal, one of each kind" do
+      # The two tests above take one terminal each, in a session that serves
+      # one request. The property is "for every accepted ref", so this is the
+      # third terminal and the sequence together: three refs from one session,
+      # ending the three different ways, each collected up to its own terminal
+      # with nothing of any of the three kinds before it and nothing after it.
+      #
+      # `:cancelled` is the one that cannot be reached by answering a request,
+      # so it is the last of the three: the gate holds its round open, and the
+      # cancel is what ends it.
+      test_pid = self()
+
+      plug = fn conn ->
+        opts = Plug.Parsers.init(parsers: [:json], json_decoder: Jason)
+        conn = Plug.Parsers.call(conn, opts)
+
+        case length(conn.body_params["messages"]) do
+          # The question alone: answered, so the request ends `{:done, _}` and
+          # commits the answer.
+          1 -> Mock.stream(conn, :messages)
+          # That answer, plus the second question: refused outright.
+          3 -> Mock.respond(conn, 500)
+          # The failed question stays in history, so the third request carries
+          # four turns. Held open by the gate until the cancel ends it.
+          4 -> gated_stream(test_pid).(conn)
+        end
+      end
+
+      pid = Mock.client(plug) |> start_session([])
+
+      {:ok, done_ref} = Session.send(pid, "First.")
+      done_events = collect_until_terminal(pid, done_ref)
+      assert match?({:done, %Result{}}, List.last(done_events))
+      refute Enum.any?(Enum.drop(done_events, -1), &terminal?/1)
+      assert drain_anthropix(pid, done_ref) == []
+
+      {:ok, error_ref} = Session.send(pid, "Second.")
+      error_events = collect_until_terminal(pid, error_ref)
+      assert match?({:error, %Anthropix.Agent.Error{}}, List.last(error_events))
+      refute Enum.any?(Enum.drop(error_events, -1), &terminal?/1)
+      assert drain_anthropix(pid, error_ref) == []
+
+      {:ok, cancelled_ref} = Session.send(pid, "Third.")
+      assert_receive {:request_started, _task_pid}, 500
+      assert :ok = Session.cancel(pid, cancelled_ref)
+
+      cancelled_events = collect_until_cancelled(pid, cancelled_ref)
+      assert List.last(cancelled_events) == :cancelled
+      refute Enum.any?(Enum.drop(cancelled_events, -1), &terminal?/1)
+      assert drain_anthropix(pid, cancelled_ref) == []
+
+      # Every event of all three requests has been read by now, so this holds
+      # the whole session to the property rather than each ref separately: an
+      # event for a fourth ref, or for `nil` after a ref was cleared, is caught
+      # here and by nothing above.
+      refute_received {:anthropix, ^pid, _any_ref, _payload}
     end
   end
 
@@ -1166,6 +1234,174 @@ defmodule Anthropix.SessionTest do
       # turns, request 2's carrying 4.
       refute_received {:request, 3, _messages}
       refute_received {:request, 4, _messages}
+    end
+  end
+
+  describe "races and late messages" do
+    # Two messages the session must see in one order rather than the other, in
+    # every case constructed rather than waited for.
+    #
+    # The construction is the same each time, and it is a monitor rather than a
+    # margin: both a request `Task` and a `Dispatcher` worker send the session
+    # their message and only then exit, so a `:DOWN` this test holds on that
+    # process says the message is already in the session's mailbox. Anything
+    # this test sends afterwards is behind it, and the session handles the two
+    # in that order.
+    #
+    # What that rests on is local delivery rather than the signal ordering
+    # rules, and the difference is worth naming: ordering is promised only
+    # between one pair of processes, and the outcome (worker -> session) and
+    # the `:DOWN` (worker -> here) have different destinations. It holds
+    # because a `send/2` to a process on the same node has put the message in
+    # that process's queue by the time it returns — so a message sent before
+    # the exit is queued before the exit happens, whoever is watching for it.
+    #
+    # The reverse orderings — a message arriving after the
+    # request is already over — are elsewhere: "cancelling a live stream round
+    # kills its request task and ends the request" delivers a late `{:data, _}`
+    # and a late result, "a deadline that fires after the terminal event
+    # produces no second terminal" a late `{:deadline, _}`, and "a successful
+    # request emits one terminal event despite the task's exit following it" a
+    # late `:DOWN` and `{:EXIT, _, :normal}`.
+
+    test "a cancel that lands behind the request's own result changes nothing" do
+      # `cancel/2` and the result that ends the request, in the mailbox
+      # together. The result is first, so the result decides: the request is
+      # already over by the time the cancel is handled, and it falls to the
+      # tolerant clause. One terminal, and it is `{:done, _}`.
+      test_pid = self()
+      pid = Mock.client(gated_stream(test_pid)) |> start_session([])
+
+      {:ok, ref} = Session.send(pid, "Write a haiku about the sky.")
+      assert_receive {:request_started, task_pid}, 500
+      task_down = Process.monitor(task_pid)
+
+      Kernel.send(task_pid, :release)
+      assert_receive {:DOWN, ^task_down, :process, ^task_pid, _reason}, 1_000
+
+      # Nothing has been read from this mailbox yet, so from the caller's side
+      # the request is still live and this is an ordinary cancel of it.
+      assert :ok = Session.cancel(pid, ref)
+
+      events = collect_until_terminal(pid, ref)
+      assert match?({:done, %Result{}}, List.last(events))
+      refute Enum.any?(Enum.drop(events, -1), &terminal?/1)
+
+      assert drain_anthropix(pid, ref) == []
+
+      # Any ref, not just this one — a `:cancelled` emitted after the ref was
+      # cleared would carry `nil`.
+      refute_received {:anthropix, ^pid, _any_ref, :cancelled}
+    end
+
+    test "a tool completing just ahead of a cancel is reported and the cancel still ends the request" do
+      # The tool's outcome and `cancel/2` in the mailbox together, outcome
+      # first. The round completes for real — the result is reported and the
+      # next round goes out — and the cancel then ends a request whose tool
+      # round is over, which is the branch of `cancel_request/1` that has no
+      # dispatcher to drain.
+      #
+      # The opposite ordering is "results that arrive while a cancelled round
+      # drains are discarded": there the cancel is handled while the worker is
+      # still holding the gate, so the round drains and its result reaches no
+      # one.
+      test_pid = self()
+
+      plug = fn conn ->
+        opts = Plug.Parsers.init(parsers: [:json], json_decoder: Jason)
+        conn = Plug.Parsers.call(conn, opts)
+
+        case length(conn.body_params["messages"]) do
+          # Round 1: the model calls the tool.
+          1 -> Mock.stream(conn, {:agent, :weather})
+          # Round 2, carrying the tool's answer. Held open by the gate and
+          # never released, so it cannot finish ahead of the cancel however
+          # the scheduler runs it — the terminal is not a race.
+          3 -> gated_stream(test_pid).(conn)
+        end
+      end
+
+      pid = Mock.client(plug) |> start_session(tools: [gated_tool(test_pid)])
+
+      {:ok, ref} = Session.send(pid, "What is the weather in London?")
+      assert_receive {:tool_gate, worker_pid}, 1_000
+      worker_down = Process.monitor(worker_pid)
+
+      Kernel.send(worker_pid, :release)
+      assert_receive {:DOWN, ^worker_down, :process, ^worker_pid, _reason}, 1_000
+
+      assert :ok = Session.cancel(pid, ref)
+
+      events = collect_until_cancelled(pid, ref)
+
+      # The tool won the race, so its round is reported in full and answered:
+      # this is what says the outcome was handled before the cancel rather
+      # than dropped by a drain.
+      assert Enum.any?(events, &match?({:tool_result, _id, "get_weather", :ok}, &1))
+      assert {:round, 2} in events
+      refute Enum.any?(Enum.drop(events, -1), &terminal?/1)
+
+      assert drain_anthropix(pid, ref) == []
+    end
+
+    test "a previous request's task exit does not disturb the request that followed it" do
+      # A request Task's exit is a message like any other, and the session can
+      # reach it after that request has ended and the next one has started.
+      # The clause that turns an exit into a failed round is pinned on
+      # `stream_task`'s pid, which by then is the *new* task's, so the old
+      # task's exit cannot fail the new request — in either of the two shapes
+      # an exit arrives in.
+      test_pid = self()
+      pid = Mock.client(gated_stream(test_pid)) |> start_session([])
+
+      {:ok, ref1} = Session.send(pid, "First.")
+      assert_receive {:request_started, first_task}, 500
+
+      # Collected rather than matched one at a time, so nothing of the first
+      # request's is left unread to satisfy the drain at the end for the wrong
+      # reason.
+      Kernel.send(first_task, :release)
+      assert match?({:done, %Result{}}, List.last(collect_until_terminal(pid, ref1)))
+
+      {:ok, ref2} = Session.send(pid, "Second.")
+      assert_receive {:request_started, second_task}, 500
+      assert %Task{pid: ^second_task} = :sys.get_state(pid).stream_task
+
+      # Cannot fail — a Task the session has just started is a different
+      # process from one that has already exited — but it names the premise
+      # the sends below rest on, and is not counted as coverage.
+      assert first_task != second_task
+
+      log =
+        ExUnit.CaptureLog.capture_log(fn ->
+          # `:normal` is the shape the first task itself already sent, repeated
+          # here so the test does not rest on when the original landed;
+          # `:boom` is the shape a task that died badly would have sent, which
+          # for a live request is a failed round.
+          Kernel.send(pid, {:EXIT, first_task, :normal})
+          Kernel.send(pid, {:EXIT, first_task, :boom})
+
+          # A round-trip, so both messages above are handled before the
+          # captured log is read — and the second request's task is still the
+          # one the session is waiting on.
+          assert %Task{pid: ^second_task} = :sys.get_state(pid).stream_task
+        end)
+
+      # The abnormal one is reported rather than swallowed: it belongs to
+      # nothing the session is running, which is worth a line in the log and
+      # is not worth failing a request over.
+      assert log =~ inspect(first_task)
+      assert log =~ ":boom"
+
+      # And the second request is untouched: it answers normally when its own
+      # gate is released.
+      Kernel.send(second_task, :release)
+      events = collect_until_terminal(pid, ref2)
+      assert match?({:done, %Result{}}, List.last(events))
+      refute Enum.any?(Enum.drop(events, -1), &terminal?/1)
+
+      assert drain_anthropix(pid, ref2) == []
+      assert drain_anthropix(pid, ref1) == []
     end
   end
 
