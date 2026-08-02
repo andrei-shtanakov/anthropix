@@ -478,9 +478,17 @@ defmodule Anthropix.SessionTest do
     end
 
     # All three terminals, so that "no terminal came before this one" means all
-    # three wherever this is used — including in the `{:done, _}` and
-    # `{:error, _}` tests below, which now also refute a stray `:cancelled`
-    # ahead of their own terminal.
+    # three wherever this is used.
+    #
+    # The `:cancelled` clause is pinned by nothing today, and a green run is
+    # not evidence that it is dead: measured, deleting it leaves this file at
+    # 44 tests, 0 failures. Every refute it feeds asks whether a terminal came
+    # *earlier* than the one collected, and no test here has an earlier
+    # `:cancelled` for the weaker predicate to miss. It is here because a
+    # predicate named `terminal?` that does not know one of the three
+    # terminals is a trap — the next test to ask this question of a request
+    # that was cancelled mid-flight would be silently blind — not because it
+    # is holding anything up right now.
     #
     # `collect_until_terminal/3` above deliberately does not stop at
     # `:cancelled`, and is left alone: "a drained request's outcome does not
