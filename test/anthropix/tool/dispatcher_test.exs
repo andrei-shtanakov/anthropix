@@ -419,6 +419,66 @@ defmodule Anthropix.Tool.DispatcherTest do
     end
   end
 
+  describe "drain/1" do
+    test "a drained dispatcher starts nothing further, with its queue still full" do
+      # The distinction from cancel/1: the queue survives, so the caller can say
+      # which tools never ran. That is also what makes fill/1's :draining clause
+      # load-bearing — it is now the only thing stopping the queue.
+      test_pid = self()
+
+      tools = [
+        tool("slow", fn _ ->
+          Kernel.send(test_pid, {:ran, "slow"})
+          Process.sleep(5_000)
+          {:ok, "never"}
+        end),
+        tool("queued", fn _ ->
+          Kernel.send(test_pid, {:ran, "queued"})
+          {:ok, "should not run"}
+        end)
+      ]
+
+      uses = [tool_use("toolu_1", "slow"), tool_use("toolu_2", "queued")]
+      {:continue, state} = Dispatcher.start(uses, tools, 1)
+
+      assert_receive {:ran, "slow"}, 500
+      assert length(state.queue) == 1
+
+      {:continue, drained} = Dispatcher.drain(state)
+
+      assert drained.mode == :draining
+      assert length(drained.queue) == 1, "drain/1 must keep the queue, unlike cancel/1"
+      refute_received {:ran, "queued"}
+      Dispatcher.shutdown(drained)
+    end
+
+    test "a queued tool never starts even when a slot frees" do
+      # The real test of the guard: settling the active entry calls fill/1, and
+      # only the :draining clause stops it dispatching the queued tool into the
+      # slot that just opened.
+      test_pid = self()
+
+      tools = [
+        tool("first", fn _ -> {:ok, "done"} end),
+        tool("queued", fn _ ->
+          Kernel.send(test_pid, {:ran, "queued"})
+          {:ok, "should not run"}
+        end)
+      ]
+
+      uses = [tool_use("toolu_1", "first"), tool_use("toolu_2", "queued")]
+      {:continue, state} = Dispatcher.start(uses, tools, 1)
+      {:continue, drained} = Dispatcher.drain(state)
+
+      # Drive the active entry to completion; its slot frees inside fill/1.
+      assert {:cancelled, settled} = drain_until_cancelled(drained)
+
+      assert settled.active == %{}
+      refute_received {:ran, "queued"}
+      assert length(settled.queue) == 1
+    end
+  end
+
   describe "shutdown/1" do
     test "kills active workers rather than waiting for them" do
       test_pid = self()

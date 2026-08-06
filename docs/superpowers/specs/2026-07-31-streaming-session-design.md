@@ -64,11 +64,41 @@ Phase A closes with a scoped review whose mutation checks target the new seams d
 If those tests do not fail, the foundation is not actually held and phase B would build on
 an unverified base.
 
+Phase A shipped and merged as PR #2.
+
 ### Phase B — the public session
 
 `StreamEvents`; the owner-linked `GenServer` with `trap_exit`; the event vocabulary and
 request refs; sequential messages; graceful cancellation; the request deadline; the
 terminal-event invariant and the races; documentation.
+
+Phase B is large enough and concurrent enough to warrant two implementation plans and two
+execution and review cycles — but it is **one delivery unit**, on one branch, with one pull
+request opened only after B2. B1 is not merged to `main` on its own and is not presented as
+finished functionality.
+
+The reason is not tidiness. A session that is owner-linked but has no lifecycle cleanup can
+orphan its stream task and its tool workers when its owner dies. Publishing that as a
+checkpoint would ship a lifecycle model known to be incomplete, and the incompleteness is
+invisible to a passing suite.
+
+**B1 — functional session core.** `Agent.Error` gains `:timeout`; `StreamEvents`; `Session`
+and request refs; the streaming API round; `Dispatcher` integration and the tool lifecycle
+events; sequential messages and the commit point; terminal `{:done, _}` and `{:error, _}`;
+`{:error, :busy}` while a request is active; path equivalence with `Agent.chat/3`.
+
+B1 must also release **its own** resources on an ordinary session stop — holding the
+`%Task{}` and the dispatcher state, per the process model above. That is not the public
+cancellation semantics, which is B2's; it is the floor that keeps an intermediate checkpoint
+from knowingly leaking processes. Where cleanup is genuinely inseparable from `trap_exit`,
+it moves to B2 and B1 stays a branch-internal checkpoint: commits and review yes, pull
+request no.
+
+**B2 — premature termination and lifecycle.** The RED test that makes the defensive
+`:draining` guard load-bearing, written **before** `Session` is wired to `Dispatcher.cancel/1`;
+graceful `cancel/2`; the request deadline; owner exit under `trap_exit`; hard cleanup through
+`Task.shutdown/2` and `Dispatcher.shutdown/1`; the terminality invariant and the mailbox
+races; and the public API documentation.
 
 ## The problem that determines the shape
 
@@ -445,10 +475,17 @@ owns explicitly:
 %Session{
   owner: pid(),
   stream_task: Task.t() | nil,
-  workers: [pid()],          # active tool workers held by the dispatcher
+  dispatcher: Dispatcher.t() | nil,   # nil between tool rounds
   ...
 }
 ```
+
+The session holds the **dispatcher's state**, not a parallel list of worker pids. The
+dispatcher already tracks its workers in `active`, keyed by pid, and `shutdown/1` is what
+retires them — killing each worker, cancelling its timer, taking back its `:DOWN` and its
+outcome. A second list in the session would be a second source of truth for the same fact,
+and the two would drift the first time a worker left `active` by a path the session did not
+model.
 
 `Task.async` links inside `Anthropix.chat/2`, so unlinking after `%Task{}` is returned
 leaves a race: the task can crash before the unlink runs. `trap_exit` closes that window
@@ -495,13 +532,30 @@ verified against the running code:
 
 So the task's exit is not evidence of failure; only its *absence of a result* is.
 
-| Signal | Response |
-| --- | --- |
-| `{:EXIT, owner, _reason}` | Hard cleanup, then stop — for any reason, `:normal` included |
-| `{task.ref, result}` | Process it and mark the task finished |
-| `{:EXIT, task_pid, _}` or `{:DOWN, …}` **after** a result | Bookkeeping only |
-| `{:EXIT, task_pid, reason}` or `{:DOWN, …}` **without** a result | The current round failed: terminal `%Agent.Error{reason: reason}` for this ref, session lives |
-| `{:EXIT, other, reason}` | An internal defect. Do not mask it blindly |
+| Signal | Response | Delivered by |
+| --- | --- | --- |
+| `{:EXIT, owner, _reason}` | Hard cleanup, then stop — for any reason, `:normal` included | **`terminate/2`, not `handle_info/2`** — see below |
+| `{task.ref, result}` | Process it and mark the task finished | `handle_info/2` |
+| `{:EXIT, task_pid, _}` or `{:DOWN, …}` **after** a result | Bookkeeping only | `handle_info/2` |
+| `{:EXIT, task_pid, reason}` or `{:DOWN, …}` **without** a result | The current round failed: terminal `%Agent.Error{reason: reason}` for this ref, session lives | `handle_info/2` |
+| `{:EXIT, other, reason}` | An internal defect. Do not mask it blindly | `handle_info/2` |
+
+**The owner's exit never reaches `handle_info/2`, and no clause should be written for it.**
+Measured on Elixir 1.19.4 / OTP 28 with a standalone probe: `:gen_server`'s own loop matches
+`{'EXIT', Parent, Reason}` and calls `terminate/2` directly, bypassing `handle_info/2`
+entirely. A linked **non-parent**'s exit does reach `handle_info/2` — the two cases differ,
+and only the second is a user message.
+
+This session's owner is always its parent: `start_link/2` is
+`GenServer.start_link(__MODULE__, {client, opts, self()})`, so the pid stored as `owner` is
+exactly the pid `proc_lib` records as parent, and nothing in the module links a non-parent
+owner. So owner-death cleanup is delivered by `Process.flag(:trap_exit, true)` plus the
+existing `terminate/2` → `__release__/1`, and a `handle_info({:EXIT, owner, _}, _)` clause
+would be unreachable code.
+
+The consequence for testing: an owner-exit test pins `trap_exit` and `terminate/2` — it fails
+loudly if the flag is removed — but it cannot pin anything about `handle_info/2` clause
+scoping, because no message reaches them on that path.
 
 The terminal state admits no second event whatever order the cleanup messages arrive in.
 
@@ -535,7 +589,10 @@ counter including a failed request; `sum_turn_usage/2` across turns with differi
 sets; the commit point for each outcome; and that committed history is valid to continue
 from.
 
-**`Dispatcher`**, beyond stage one's twenty executor tests:
+**`Dispatcher` — delivered in phase A.** This list was written before the phases were split
+and is kept as the record of what the foundation owes. Every item below now ships and is
+covered; phase B must **not** re-specify them, or its implementer will write tests that
+already exist:
 
 - the concurrency window is never exceeded
 - result order matches the original `tool_use` order
@@ -554,6 +611,21 @@ from.
 - `shutdown/1` cancels the timers and kills the workers, where `cancel/1` does neither
 - the synchronous path still runs the entire queue
 - while draining, tool results reach neither the model nor the subscriber
+
+Two properties were added during phase A that this list did not anticipate, and phase B
+depends on both: `start/3` raises `ArgumentError` on a non-positive `max_concurrency`
+rather than deadlocking, and `shutdown/1` leaves nothing of the dispatcher's in the
+caller's mailbox — no timer message, no `:DOWN`, and no already-sent worker outcome.
+
+**`Dispatcher` — new in phase B.** Only the integration belongs here, driven by a session
+that never blocks:
+
+- a non-blocking driver advances a batch purely from `handle_info/2`, with no `receive` of
+  its own
+- `{:complete, results}` reaches `Machine.tools_done/2` in the original `tool_use` order
+- the session's `handle_info/2` ignores dispatcher messages whose ref is not the active
+  round's, so a late batch cannot disturb a new request
+- one `:tool_result` event per tool use, and none at all while draining
 
 **Path equivalence** — the same scenario through `Agent.chat/3` and through `Session`
 produces the same final `messages`, `usage` and `response`. This is the test that catches
