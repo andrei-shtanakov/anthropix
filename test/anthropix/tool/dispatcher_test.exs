@@ -449,6 +449,7 @@ defmodule Anthropix.Tool.DispatcherTest do
       assert drained.mode == :draining
       assert length(drained.queue) == 1, "drain/1 must keep the queue, unlike cancel/1"
       refute_received {:ran, "queued"}
+      Dispatcher.shutdown(drained)
     end
 
     test "a queued tool never starts even when a slot frees" do
